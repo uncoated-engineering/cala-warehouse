@@ -67,14 +67,14 @@
 {% endmacro %}
 
 
-{#- SQL literal helpers. Strings: quotes doubled, backslashes dropped (BigQuery
-    treats them as escapes), length capped. Timestamps: naive UTC text cast to
+{#- SQL literal helpers. Strings: length capped, quoted by the adapter's own
+    rules (sql_string in cross_db.sql). Timestamps: naive UTC text cast to
     the adapter's timestamp type. -#}
 {% macro quality_str(value, max_len=1000) -%}
   {%- if value is none -%}
     cast(null as {{ dbt.type_string() }})
   {%- else -%}
-    '{{ (value | string)[:max_len] | replace("\\", "/") | replace("'", "''") }}'
+    {{ sql_string((value | string)[:max_len]) }}
   {%- endif -%}
 {%- endmacro %}
 
