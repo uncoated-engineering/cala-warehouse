@@ -104,3 +104,32 @@
 {% macro bigquery__bool_and_agg(expression) -%}
   logical_and({{ expression }})
 {%- endmacro %}
+
+{#- Seconds from timestamp a to timestamp b (positive when b is later). -#}
+{% macro seconds_between(a, b) -%}
+  {{ return(adapter.dispatch('seconds_between', 'cala_warehouse')(a, b)) }}
+{%- endmacro %}
+
+{% macro default__seconds_between(a, b) -%}
+  date_diff('second', {{ a }}, {{ b }})
+{%- endmacro %}
+
+{% macro bigquery__seconds_between(a, b) -%}
+  timestamp_diff({{ b }}, {{ a }}, second)
+{%- endmacro %}
+
+{#- A Jinja value as a SQL string literal. DuckDB doubles a single quote and
+    takes backslashes and newlines literally. BigQuery reads 'it''s' as two
+    adjacent literals (a syntax error), escapes with a backslash instead, and
+    does not let a quoted literal span lines, so all three are escaped there. -#}
+{% macro sql_string(value) -%}
+  {{ return(adapter.dispatch('sql_string', 'cala_warehouse')(value)) }}
+{%- endmacro %}
+
+{% macro default__sql_string(value) -%}
+  '{{ value | string | replace("'", "''") }}'
+{%- endmacro %}
+
+{% macro bigquery__sql_string(value) -%}
+  '{{ value | string | replace("\\", "\\\\") | replace("'", "\\'") | replace("\n", "\\n") | replace("\r", "\\r") }}'
+{%- endmacro %}

@@ -32,6 +32,11 @@ balances cala itself persisted.
 - `make build FULL_REFRESH=1` — rebuild incremental models. Required after `make fixtures`
   (the seeds are replaced, and `stg_cala_entries` would otherwise keep the old batch).
 - `make docs` — generate the dbt docs site
+- `make quality` — `dbt run --select tag:quality --no-write-json`: refresh the KPI marts from what the
+  hooks recorded (a run's own results reach the marts on the next materialisation; no tests re-run).
+  It leaves `target/manifest.json` alone, so the MCP server keeps the last full invocation's manifest.
+- `--vars '{cala_warehouse_record_quality: false}'` on any dbt command — the quality hooks record nothing
+  (unset, they record only when this project is the root; a consuming project opts in with `true`)
 - `TARGET=bigquery make build` — same package against BigQuery (needs credentials, see `dbt/profiles.yml`)
 - Single model: `cd dbt && uv run dbt build --select fct_entries+`
 - Single test: `cd dbt && uv run dbt test --select assert_balances_reconcile`
@@ -91,11 +96,16 @@ dbt/models/marts/          dims, facts, and the trial balance report
         │
 dbt/tests/                 singular tests = the accounting controls
         │
+dbt/macros/quality.sql     on-run-start / on-run-end hooks: every invocation appends
+quality.*                  its test results, model row counts and source freshness
+stg_quality_* / marts      -> fct_test_results, fct_row_count_drift, rpt_quality_kpis
+        │                     (tag:quality; `make quality` refreshes them)
 mcp/cala_mcp/              MCP server over dbt/target/manifest.json + the DuckDB file
   manifest.py              Manifest / Relation: models, columns, grain, lineage; require() gate
   db.py                    read-only DuckDB connection; Decimal -> exact string
   tools.py                 describe_model, list_models, trial_balance,
-                           explain_account_balance, reconcile as plain functions
+                           explain_account_balance, reconcile, erasures, quality_kpis
+                           as plain functions
   server.py                MCPServer registration, ToolError mapping, stdio entrypoint
 mcp/tests/                 pytest over the built warehouse (no fixtures of its own)
 
@@ -183,6 +193,39 @@ extract/tests/             pytest against that Postgres; needs CALA_PG_URL
   the other staging models are views and need nothing. A mart that carries a
   personal field must be listed in the control's `holders`.
 
+### Quality layer rules (dbt/macros/quality.sql, stg_quality_*, tag:quality)
+- The hooks run in every project that installs this package (dbt runs package
+  hooks too), so both are gated by `quality_recording_enabled()`: var
+  `cala_warehouse_record_quality` when set, else `project_name ==
+  'cala_warehouse'`. Off means nothing is created, not even the schema;
+  `stg_quality_*` therefore read `optional_source(..., quality_columns(...))`,
+  and `quality_columns` is also what the DDL is built from. Change one table's
+  shape there and nowhere else.
+- The hooks record, they never gate. `quality_record_results` must not raise
+  on a failed test or an odd result; the build's exit code already carries
+  that. Keep inserts to one batched statement per table so BigQuery pays one
+  small job each. Both hooks end with `adapter.commit()`: a hook whose
+  rendered SQL is empty never commits the transaction `statement()` opened.
+- Recorded rows are facts about a past run. An invocation's own results
+  reach the marts on the next materialisation (`make quality`), never in the
+  same run; do not try to close that loop.
+- Quality-tagged models are not row-counted (they grow by construction and
+  would flag their own drift). Tag any new quality model `quality`.
+- Nothing a hook records may carry a data value: no failure rows
+  (`store_failures`), no error text (an errored test's message quotes the
+  value that broke it), no sampled values. The quality tables are
+  append-only, outside every erasure and not among the erasure control's
+  `holders`; `message` is kept only for `fail` / `warn`, where it is dbt's
+  own "Got N results" template.
+- `is_outlier` and `all_controls_passed` are KPIs, not tests. A dbt test on
+  the quality marts checks shape (grain, ranges), never "the last build was
+  green"; that would make one red build fail the next one too.
+- Context attributes the hooks rely on (dbt-core 1.12): `results[].node`,
+  `.status`, `.failures`, `.execution_time`, `.message`; on generic test
+  nodes `attached_node` and `test_metadata.name`; on every node
+  `depends_on.nodes`, `tags`, `config.materialized`, `relation_name`;
+  `invocation_id` and `run_started_at` from the context.
+
 ### MCP server rules (mcp/)
 - Every identifier in a query comes from the manifest: `manifest.model(name)`
   for the relation, `rel.col(name)` / `rel.require(...)` for columns,
@@ -258,4 +301,4 @@ explicitly says it is producing an "available" balance.
 
 ### Commits
 - Conventional commits: `feat(scope):`, `fix(scope):`, `test:`, `docs:`, `chore:`.
-- Scope is the layer: `fixtures`, `staging`, `marts`, `tests`, `ci`, `mcp`, `extract`, `erasure`.
+- Scope is the layer: `fixtures`, `staging`, `marts`, `tests`, `ci`, `mcp`, `extract`, `erasure`, `quality`.
