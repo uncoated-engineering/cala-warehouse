@@ -32,8 +32,9 @@ balances cala itself persisted.
 - `make build FULL_REFRESH=1` — rebuild incremental models. Required after `make fixtures`
   (the seeds are replaced, and `stg_cala_entries` would otherwise keep the old batch).
 - `make docs` — generate the dbt docs site
-- `make quality` — `dbt run --select tag:quality`: refresh the KPI marts from what the hooks recorded
-  (a run's own results reach the marts on the next materialisation; no tests re-run)
+- `make quality` — `dbt run --select tag:quality --no-write-json`: refresh the KPI marts from what the
+  hooks recorded (a run's own results reach the marts on the next materialisation; no tests re-run).
+  It leaves `target/manifest.json` alone, so the MCP server keeps the last full invocation's manifest.
 - `TARGET=bigquery make build` — same package against BigQuery (needs credentials, see `dbt/profiles.yml`)
 - Single model: `cd dbt && uv run dbt build --select fct_entries+`
 - Single test: `cd dbt && uv run dbt test --select assert_balances_reconcile`

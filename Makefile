@@ -72,9 +72,12 @@ docs:
 # The quality hooks (dbt/macros/quality.sql) record every invocation's test
 # results, row counts and freshness AFTER it ends, so a run's own numbers
 # only reach the KPI marts on the next materialisation. This refreshes just
-# those marts (tag:quality) without re-running the tests.
+# those marts (tag:quality) without re-running the tests. --no-write-json
+# keeps target/manifest.json from the last full invocation: a selective run
+# writes one without the compiled SQL of every other node, and the MCP suite
+# cross-checks reconcile against the controls' compiled SQL.
 quality:
-	cd $(DBT_DIR) && $(DBT) run --target $(TARGET) --select tag:quality
+	cd $(DBT_DIR) && $(DBT) run --target $(TARGET) --select tag:quality --no-write-json
 
 # Also drops dlt's local pipeline state (.dlt/). The extractor would recover
 # on its own (the watermark follows the warehouse, not the local file), but a
