@@ -23,7 +23,7 @@ def test_quality_kpis_shape(paths):
     result = quality_kpis(3, **paths)
     assert result["grain"] == ["invocation_id"]
     assert isinstance(result["runs"], list) and len(result["runs"]) <= 3
-    assert isinstance(result["latest_failing_tests"], list)
+    assert isinstance(result["latest_not_passed_tests"], list)
     assert isinstance(result["latest_drift_outliers"], list)
     if not result["runs"]:
         assert "no runs recorded yet" in result["note"]
@@ -44,7 +44,7 @@ def test_latest_recorded_build_passed_every_control(paths, duckdb_path):
     assert 0 <= float(latest["pass_rate"]) <= 1
     assert latest["controls_run"] >= 5
     assert latest["all_controls_passed"] is True
-    assert result["latest_failing_tests"] == []
+    assert result["latest_not_passed_tests"] == []
     assert latest["outbox_max_sequence"] == 5207
     # the fixtures' newest outbox row is dated 2026-09-06; the lag is days, not negative
     assert float(latest["outbox_freshness_lag_s"]) > 0

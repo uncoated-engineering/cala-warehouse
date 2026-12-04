@@ -686,11 +686,12 @@ def quality_kpis(
     every accounting control passed), source freshness lag, and row-count
     drift, newest run first.
 
-    Returns the last_n rows of rpt_quality_kpis, the tests that failed or
-    errored in the latest recorded run, and the models whose row count
-    moved past the drift threshold in that run. The package's own hooks
-    record every invocation after it ends, so the latest row describes the
-    previous build; `make quality` refreshes the marts.
+    Returns the last_n rows of rpt_quality_kpis; latest_not_passed_tests,
+    every test the latest recorded run did not pass (status fail, error,
+    warn or skipped, each row carrying its status); and the models whose
+    row count moved past the drift threshold in that run. The package's own
+    hooks record every invocation after it ends, so the latest row describes
+    the previous build; `make quality` refreshes the marts.
     """
     manifest = _manifest(manifest_path)
     kpis = manifest.model("rpt_quality_kpis")
@@ -713,11 +714,11 @@ def quality_kpis(
             f"order by {kpis.col('run_started_at')} desc, {kpis.col('invocation_id')} limit ?",
             [max(last_n, 1)],
         )
-        failing: list[dict[str, Any]] = []
+        not_passed: list[dict[str, Any]] = []
         outliers: list[dict[str, Any]] = []
         if runs:
             latest = runs[0]["invocation_id"]
-            failing = wh.query(
+            not_passed = wh.query(
                 f"select {_select_list(tests, *test_cols)} from {tests.relation_name} "
                 f"where {tests.col('invocation_id')} = ? and not {tests.col('passed')} "
                 f"order by {tests.col('test_name')}",
@@ -731,16 +732,17 @@ def quality_kpis(
             )
 
     result: dict[str, Any] = {
-        "source": f"{kpis.name}; failing tests from {tests.name}; outliers from {drift.name}",
+        "source": f"{kpis.name}; tests not passed from {tests.name}; outliers from {drift.name}",
         "grain": list(kpis.grain),
         "runs": runs,
         "latest_invocation_id": runs[0]["invocation_id"] if runs else None,
-        "latest_failing_tests": failing,
+        "latest_not_passed_tests": not_passed,
         "latest_drift_outliers": outliers,
     }
     if not runs:
         result["note"] = (
             "no runs recorded yet: the hooks record an invocation after it ends, so the first "
-            "rows appear after a second `make build` (or `make quality`)"
+            "rows appear after a second `make build` (or `make quality`); a project that installs "
+            "this package records nothing unless it sets var cala_warehouse_record_quality"
         )
     return result

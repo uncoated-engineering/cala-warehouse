@@ -427,7 +427,7 @@ guess the meaning of. Seven read-only tools:
 | `explain_account_balance(account_id, currency, layer, journal_id=None, limit=200)` | the `fct_account_balances` row(s) and the ordered entry chain with running debit, credit and signed totals, plus cala's own figure for the grain |
 | `reconcile(as_of=None, limit=500)` | the leaf and account-set reconciliation controls; `mismatches` is empty when green. With `as_of`, cala's side comes from `cala_balance_history` |
 | `erasures(entity_id=None, limit=100)` | the erasure log from `fct_erasures`: what was redacted, on whose request, and how often a later run had to redact it again |
-| `quality_kpis(last_n=10)` | the last runs of `rpt_quality_kpis` (pass rate, controls, freshness lag, drift), the tests that failed in the latest recorded run, and its drift outliers |
+| `quality_kpis(last_n=10)` | the last runs of `rpt_quality_kpis` (pass rate, controls, freshness lag, drift); `latest_not_passed_tests`, every test the latest recorded run did not pass (fail, error, warn, skipped); and that run's drift outliers |
 
 Rules the server keeps:
 
@@ -512,9 +512,11 @@ it. The hooks never record a data value: no failing rows, and no error text,
 because a database error quotes the value that broke it (an account name in
 a failed cast, say) and the quality tables are outside every erasure.
 
-`quality_kpis(last_n)` on the MCP server returns the last runs, the tests
-that failed in the latest recorded run and its drift outliers, so "what
-broke last night, and was it the data or the build?" is one call. Two
+`quality_kpis(last_n)` on the MCP server returns the last runs,
+`latest_not_passed_tests` (every test the latest recorded run did not pass:
+fail, error, warn or skipped, each with its status) and that run's drift
+outliers, so "what broke last night, and was it the data or the build?" is
+one call. Two
 things to know when reading the numbers: the entries stream's freshness lag
 is inflated by backdated entries (`recorded_at` is caller-supplied, see
 "Extraction"), so the outbox lag is the ingestion-lag signal; and the seeds
