@@ -414,7 +414,9 @@ models:
       - name: generic_test_name
         description: The generic test macro (unique, not_null, ...); null for singular tests.
       - name: tested_model
-        description: The model or source the test is attached to, when dbt records it.
+        description: >
+          The model or source a generic test is attached to; for a control, the
+          one relation it reads, null when it reads several (most do).
       - name: status
         description: "pass | fail | error | warn | skipped, as dbt reported it."
         tests:

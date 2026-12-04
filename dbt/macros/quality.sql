@@ -99,18 +99,20 @@
 {%- endmacro %}
 
 {#- The model or source a test is attached to, by name. Generic tests carry
-    `attached_node`; singular tests only their depends_on list. -#}
+    `attached_node`; singular tests only their depends_on list, which names
+    one subject only when the test reads one relation. A control that joins
+    several (assert_balances_reconcile reads three) has no single subject,
+    and naming the first dependency would blame an arbitrary one. -#}
 {% macro quality_tested_model(node) -%}
   {%- set attached = node.attached_node if node.attached_node is defined else none -%}
   {%- if attached -%}
     {{ return(attached.split('.')[-1]) }}
   {%- endif -%}
-  {%- for dep in node.depends_on.nodes -%}
-    {%- if dep.startswith('model.') or dep.startswith('source.') -%}
-      {{ return(dep.split('.')[-1]) }}
-    {%- endif -%}
+  {%- set subjects = [] -%}
+  {%- for dep in node.depends_on.nodes if dep.startswith('model.') or dep.startswith('source.') -%}
+    {%- do subjects.append(dep.split('.')[-1]) -%}
   {%- endfor -%}
-  {{ return(none) }}
+  {{ return(subjects[0] if subjects | length == 1 else none) }}
 {%- endmacro %}
 
 
