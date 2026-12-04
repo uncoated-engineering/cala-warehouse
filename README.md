@@ -12,7 +12,7 @@ from raw double-entry lines and proves it equals what cala itself persisted.
 
 ```sh
 make install   # uv sync
-make build     # dbt seed, then dbt build: 17 seeds, 22 models, 103 tests, ~10s
+make build     # dbt seed, then dbt build: 17 seeds, 25 models, 124 tests, ~10s
 make mcp       # read-only MCP server (stdio) over the marts; see "MCP server" below
 make extract   # land the same 17 tables from a live cala Postgres; see "Extraction" below
 make erase ARGS="account <uuid> --reason DSAR-42 --with-entries"   # see "Erasure propagation"
@@ -28,12 +28,13 @@ after running cala's integration suite (`fixtures/generate.sh`, provenance in
 | control | what it checks | result |
 |---|---|---|
 | `assert_debits_equal_credits` | per (transaction, currency): Σ debits = Σ credits | passes, 563 transactions |
-| `assert_debits_equal_credits_per_layer` | the same, per (transaction, currency, **layer**) | passes; cala does not document this stricter invariant, it holds empirically |
-| `assert_no_sequence_gaps` | per entity id, `sequence` is 1..n with no gaps, on all five event streams | passes; a completeness control |
+| `assert_debits_equal_credits_per_layer` | the same, per (transaction, currency, **layer**) | passes; cala does not document this stricter invariant, but its template code enforces it |
+| `assert_no_sequence_gaps` | per entity id, `sequence` is 1..n with no gaps, on all six event streams | passes; a completeness control |
 | `assert_balance_history_complete` | per (journal, account, currency), the landed balance history versions are exactly 1..n with n = cala's `latest_version`: no gap, no duplicate, no key on one side only | passes on 1,797 keys, 3,340 versions; the completeness control for the by-version load |
 | `assert_balances_reconcile` | balances rebuilt from entries = cala's `cala_current_balances`, full grain, exact decimals, zero tolerance | passes on 2,643 (journal, account, currency, layer) rows |
 | `assert_account_set_balances_reconcile` | cala's account-set balances = our rollup through the recursive membership closure | passes on 78 set balance rows |
 | `assert_erased_entities_hold_no_personal_data` | every entity in the erasure log holds no value in its personal fields, in staging, marts, raw state tables and outbox payloads | passes; empty on the seeds, exercised in CI after an erasure |
+| `assert_entries_match_their_template` | every posted line is the entry at its position in the template version that produced it, every template entry produced a line, and every field the template states as a constant equals the posted value | passes on 3,286 lines of 563 transactions, 41 template versions |
 
 Plus a trial balance (`rpt_trial_balance`) whose `difference` column is zero on
 all 101 (journal, currency, layer) rows, enforced by a test.
@@ -62,12 +63,14 @@ fixtures/
 dbt/
   dbt_project.yml      seeds typed per table; UUIDs as strings, JSON as strings
   profiles.yml         targets: duckdb (default), bigquery
-  macros/cross_db.sql  json_string / json_decimal / ... dispatch per adapter
+  macros/cross_db.sql  json_string / json_decimal / unnest_json_array / ... dispatch per adapter
+  macros/cel.sql       cel_literal(): the value of a template field whose CEL source is one constant
   macros/quality.sql   on-run-start / on-run-end hooks that record every invocation
   models/staging/      one model per event stream + the outbox + cala's balances
                        + stg_quality_*: what the hooks recorded
-  models/marts/        dims, facts, trial balance, the erasure log, the quality KPIs; every column described in marts.yml
-  tests/               the seven controls above
+  models/marts/        dims, facts, trial balance, tx templates, the erasure log, the quality KPIs;
+                       every column described in marts.yml
+  tests/               the eight controls above
 mcp/
   cala_mcp/            the MCP server: manifest reader, read-only DuckDB, tools
   tests/               pytest over the built warehouse, incl. reconcile() == []
@@ -91,6 +94,7 @@ flowchart LR
     SE[cala_account_set_events]
     OB[cala_persistent_outbox_events]
     TE[cala_transaction_events]
+    TT[cala_tx_template_events]
     EE[cala_entry_events]
     CB[cala_current_balances]
     BH[cala_balance_history]
@@ -102,6 +106,7 @@ flowchart LR
   SE --> stg_cala_account_sets
   OB --> stg_cala_account_set_members
   TE --> stg_cala_transactions
+  TT --> stg_cala_tx_templates
   EE -->|incremental| stg_cala_entries
   CB --> stg_cala_balances
   stg_cala_accounts --> dim_accounts
@@ -110,6 +115,12 @@ flowchart LR
   stg_cala_entries --> fct_entries
   stg_cala_transactions --> fct_entries
   fct_entries --> fct_transactions
+  stg_cala_tx_templates --> dim_tx_template_entries --> dim_tx_templates
+  stg_cala_tx_templates --> dim_tx_templates
+  dim_tx_templates -->|tx_template_version| fct_transactions
+  dim_tx_template_entries -.-> matched{{assert_entries_match_their_template}}
+  fct_transactions -.-> matched
+  fct_entries -.-> matched
   fct_entries --> fct_account_balances --> rpt_trial_balance
   fct_account_balances -.-> reconcile{{assert_balances_reconcile}}
   stg_cala_balances -.-> reconcile
@@ -158,12 +169,18 @@ Account-set membership is not an entity event in cala; adds and removes exist
 only on the outbox (`AccountSetMemberCreated` / `Removed`), so
 `stg_cala_account_set_members` reads the outbox.
 
+`stg_cala_tx_templates` stages cala's posting rules. Every field of a
+template is CEL source evaluated per posting (`decimal('100')`,
+`params.sender`, `SETTLED`); staging keeps the params, the transaction header
+and the entries as JSON text and unpacks the header's six expressions.
+
 **Marts:**
 
 - `fct_entries`: one row per double-entry line, with `debit_units` /
   `credit_units` split out so everything downstream is a plain sum.
-- `fct_transactions`: one row per transaction with entry counts and an
-  `is_balanced` flag.
+- `fct_transactions`: one row per transaction with entry counts, an
+  `is_balanced` flag and `tx_template_version`, the template version it was
+  posted with (cala does not record it; see the findings).
 - `fct_account_balances`: rebuilt from `fct_entries` at the full grain, signed
   by the account's normal balance side. Independent of cala's projection.
 - `rpt_trial_balance`: per journal, currency and layer: total debits, total
@@ -176,6 +193,15 @@ only on the outbox (`AccountSetMemberCreated` / `Removed`), so
   so it is a DAG: `path` is part of the grain and the walk refuses to
   re-enter a set already on its path. The fixtures reach depth 16.
 - `dim_account_sets`: one row per set with depth, parent and descendant counts.
+- `dim_tx_templates`: SCD-2, one row per template version with its params
+  and transaction-level CEL, `valid_from` / `valid_to` on the event's
+  `recorded_at`. The version is the event sequence, as in cala's posting
+  path.
+- `dim_tx_template_entries`: one row per (template, version, entry
+  position), the JSON array exploded through `unnest_json_array` (WITH
+  ORDINALITY on DuckDB, WITH OFFSET on BigQuery). Each field's CEL source,
+  and its value where the source is one constant (`cel_literal`), so a posted
+  line is checked against its template in SQL without evaluating CEL.
 
 ## Findings from the fixtures
 
@@ -183,7 +209,11 @@ Things the tests surfaced that were not in the design brief:
 
 - **Debits = credits holds per layer.** cala only documents the invariant per
   (transaction, currency). The stricter per-(transaction, currency, layer)
-  test passes on every fixture transaction, so it ships as a test.
+  test passes on every fixture transaction, so it ships as a test. Reading
+  the template code for `explain_transaction` showed why: `prep_entries`
+  (`cala-ledger/src/tx_template/mod.rs`) totals a transaction's entries per
+  (currency, layer) and refuses it unless every total is zero. It is
+  enforced at posting, not only empirical.
 - **Set rollups are journal-scoped.** An account can be a member of sets in
   different journals, and cala only rolls a posting into ancestor sets in the
   posting's journal. The first version of the set reconciliation assumed sets
@@ -202,7 +232,36 @@ Things the tests surfaced that were not in the design brief:
 - **The outbox is not a complete change signal for templates.** One fixture
   template has two `initialized` events and one outbox row, and the outbox
   enum has no `TxTemplateUpdated`. Templates are immutable and tiny, so the
-  extractor replaces that stream instead of keying it.
+  extractor replaces that stream instead of keying it. The second event is
+  not cala's: cala has no API to change a template (`TxTemplateEvent` has one
+  variant). Its own test
+  `a_stale_template_cache_is_refreshed_via_the_fence_version_check` inserts
+  sequence 2 by SQL, with the transaction description set to the constant
+  `'refreshed-body'`, to simulate an update; the outbox never heard of it
+  because cala never wrote it.
+- **A template's version is its event sequence, and a transaction does not
+  record it.** cala writes `values.version = 1` on every template; the
+  version its posting path re-checks, and posts with, is
+  `max(sequence)` of the template's events (`posting/repo.rs`). Both events
+  of the template above say version 1 and differ in body, and a transaction
+  was posted with each: the one before the insert has no description, the
+  one after says `refreshed-body`. A transaction carries `tx_template_id`
+  only, so `fct_transactions.tx_template_version` attributes it: the
+  template's only version (every other fixture template, and every template
+  cala's API can make), else the version valid at the transaction's
+  `created_at`. On the fixtures that puts the two transactions on versions 1
+  and 2, which is what their descriptions say. With a caller-supplied clock
+  the time attribution is best effort; no version valid at `created_at`
+  leaves it null and the control reports it.
+- **Lines match their template by position.** `prep_entries` gives the line
+  built from the n-th template entry `sequence` n. On the fixtures all 3,286
+  lines pair one-to-one with a template entry on `entry_sequence =
+  entry_position`, none left over on either side, and every field the
+  template states as a constant agrees with the posted line: `entry_type` and
+  `direction` on all 3,286, `layer` and `currency` on 3,254, `units` on 3,240,
+  the account on the one line whose template names it (`uuid('...')`); the
+  rest come from params. `entry_type` is unique within every fixture template
+  too, but only by convention, so nothing matches on it.
 - **A snapshot's xmax is not a marker.** It is "latest completed xid + 1",
   and a running transaction can sit at or above it; the first version of
   the abandonment proof used it and passed while a transaction was still
@@ -473,7 +532,25 @@ re-merges the account's events and they are redacted again, new event
 included; a full refresh keeps the log; a `forgot` event on the stream is
 honoured on the run that lands it and never filed twice. CI erases an account
 with its entries on the extracted warehouse, rebuilds, extracts again and
-rebuilds, with the seven controls green throughout.
+rebuilds, with the eight controls green throughout.
+
+### Templates are not personal data
+
+A tx template is the posting rule itself: params, and CEL source for each
+field of the transaction and its entries. It is written by the application
+that configures the ledger, shared by every transaction posted with it, and
+keyed by an id no erasure request names; it holds an expression like
+`params.sender`, not anyone's value. So templates are not in `KINDS`, and
+`stg_cala_tx_templates`, `dim_tx_templates` and `dim_tx_template_entries`
+are not holders in the erasure control. The one place a template can carry
+text into a transaction is a constant (`'refreshed-body'` above), and a
+constant is by construction the same for everyone the template posts for.
+`explain_transaction` shows the template's expression and the transaction's
+value side by side and takes the value only from `fct_transactions` /
+`fct_entries`: an erased description or metadata comes back null, never
+filled in from the template. An application that writes a person's name
+into a template constant is outside this policy, and outside what an
+erasure of that person's transactions can reach.
 
 ### Finding: cala has no forgettable fields
 
@@ -492,7 +569,7 @@ still put in plain fields.
 `make mcp` starts a [Model Context Protocol](https://modelcontextprotocol.io)
 server over the DuckDB file dbt produces, so an agent can ask ledger
 questions in ledger terms instead of writing SQL against tables it has to
-guess the meaning of. Seven read-only tools:
+guess the meaning of. Eight read-only tools:
 
 | tool | answers |
 |---|---|
@@ -500,6 +577,7 @@ guess the meaning of. Seven read-only tools:
 | `list_models()` | every model with its grain and one-line description |
 | `trial_balance(journal_id, as_of=None)` | `rpt_trial_balance` for one journal; with `as_of`, recomputed from `fct_entries` where `recorded_at <= as_of` |
 | `explain_account_balance(account_id, currency, layer, journal_id=None, limit=200)` | the `fct_account_balances` row(s) and the ordered entry chain with running debit, credit and signed totals, plus cala's own figure for the grain |
+| `explain_transaction(transaction_id)` | the `fct_transactions` row; the template version it was posted with (code, params, transaction- and entry-level CEL from `dim_tx_templates` / `dim_tx_template_entries`); the posted lines in order with account code and name, each matched to its template entry by position and checked against every constant the template states; lines or template entries that do not pair up; debits, credits and a balanced flag per (currency, layer) |
 | `reconcile(as_of=None, limit=500)` | the leaf and account-set reconciliation controls; `mismatches` is empty when green. With `as_of`, cala's side comes from `cala_balance_history` |
 | `erasures(entity_id=None, limit=100)` | the erasure log from `fct_erasures`: what was redacted, on whose request, and how often a later run had to redact it again |
 | `quality_kpis(last_n=10)` | the last runs of `rpt_quality_kpis` (pass rate, controls, freshness lag, drift); `latest_not_passed_tests`, every test the latest recorded run did not pass (fail, error, warn, skipped); and that run's drift outliers |
@@ -574,7 +652,7 @@ Three marts, tagged `quality`, turn the rows into KPIs tracked over time:
 
 | mart | grain | KPI |
 |---|---|---|
-| `fct_test_results` | (invocation, test) | pass rate history per test; `is_control` separates the seven accounting controls from the schema tests |
+| `fct_test_results` | (invocation, test) | pass rate history per test; `is_control` separates the eight controls from the schema tests |
 | `fct_row_count_drift` | (invocation, model) | row count against the previous build of the same model; `is_outlier` past `var('row_count_drift_threshold_pct')` (20 by default) |
 | `rpt_quality_kpis` | invocation | one row per run: `pass_rate`, `all_controls_passed`, `outbox_freshness_lag_s`, `entries_freshness_lag_s`, `max_abs_drift_pct`, `outlier_models` |
 
@@ -641,10 +719,8 @@ No auth on the MCP server either: it is a local stdio process over a local
 file, which is the right shape for v1 and the wrong one for anything shared.
 
 Ideas that follow from this one: an as-of membership closure so
-`reconcile(as_of)` can rebuild set rollups at a past instant; a
-`explain_transaction` tool walking a transaction's lines and the template
-that produced them; the same tools over BigQuery once the package has run
-there.
+`reconcile(as_of)` can rebuild set rollups at a past instant; the same tools
+over BigQuery once the package has run there.
 
 ## Development
 
