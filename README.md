@@ -12,7 +12,7 @@ from raw double-entry lines and proves it equals what cala itself persisted.
 
 ```sh
 make install   # uv sync
-make build     # dbt seed, then dbt build: 17 seeds, 16 models, 75 tests, ~10s
+make build     # dbt seed, then dbt build: 17 seeds, 22 models, 102 tests, ~10s
 make mcp       # read-only MCP server (stdio) over the marts; see "MCP server" below
 make extract   # land the same 17 tables from a live cala Postgres; see "Extraction" below
 make erase ARGS="account <uuid> --reason DSAR-42 --with-entries"   # see "Erasure propagation"
@@ -481,7 +481,7 @@ Three marts, tagged `quality`, turn the rows into KPIs tracked over time:
 
 | mart | grain | KPI |
 |---|---|---|
-| `fct_test_results` | (invocation, test) | pass rate history per test; `is_control` separates the five accounting controls from the schema tests |
+| `fct_test_results` | (invocation, test) | pass rate history per test; `is_control` separates the six accounting controls from the schema tests |
 | `fct_row_count_drift` | (invocation, model) | row count against the previous build of the same model; `is_outlier` past `var('row_count_drift_threshold_pct')` (20 by default) |
 | `rpt_quality_kpis` | invocation | one row per run: `pass_rate`, `all_controls_passed`, `outbox_freshness_lag_s`, `entries_freshness_lag_s`, `max_abs_drift_pct`, `outlier_models` |
 

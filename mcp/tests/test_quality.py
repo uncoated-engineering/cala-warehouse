@@ -1,8 +1,9 @@
 """The quality KPIs over the built warehouse.
 
 The hooks record an invocation after it ends, so the KPI marts describe
-previous builds. CI runs `make build` twice before this suite; locally a
-single build leaves the marts empty and the row-level assertions skip.
+previous builds. CI runs `make test && make quality` after `make build`
+(the extract job builds three times) before this suite; locally a single
+build leaves the marts empty and the row-level assertions skip.
 """
 
 import duckdb

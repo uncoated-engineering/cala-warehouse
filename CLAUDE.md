@@ -102,7 +102,8 @@ mcp/cala_mcp/              MCP server over dbt/target/manifest.json + the DuckDB
   manifest.py              Manifest / Relation: models, columns, grain, lineage; require() gate
   db.py                    read-only DuckDB connection; Decimal -> exact string
   tools.py                 describe_model, list_models, trial_balance,
-                           explain_account_balance, reconcile, quality_kpis as plain functions
+                           explain_account_balance, reconcile, erasures, quality_kpis
+                           as plain functions
   server.py                MCPServer registration, ToolError mapping, stdio entrypoint
 mcp/tests/                 pytest over the built warehouse (no fixtures of its own)
 
@@ -189,6 +190,7 @@ extract/tests/             pytest against that Postgres; needs CALA_PG_URL
 - `stg_cala_entries` re-selects erased entry ids on every incremental run;
   the other staging models are views and need nothing. A mart that carries a
   personal field must be listed in the control's `holders`.
+
 ### Quality layer rules (dbt/macros/quality.sql, stg_quality_*, tag:quality)
 - The hooks record, they never gate. `quality_record_results` must not raise
   on a failed test or an odd result; the build's exit code already carries
