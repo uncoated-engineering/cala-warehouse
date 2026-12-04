@@ -15,14 +15,22 @@ import duckdb
 import psycopg
 import pytest
 
-from cala_extract.fixture_db import insert_rows, load_fixtures
+from cala_extract.fixture_db import load_fixtures
 from cala_extract.pipeline import ForeignTables
-from cala_extract.source import OUTBOX, STATE, STREAMS, Snapshot, resolve_watermark
+from cala_extract.source import OUTBOX, STATE, STREAMS, VERSIONED, Snapshot, resolve_watermark
 from cala_extract.tables import ALL_TABLES
 
 from warehouse_checks import assert_raw_equals_seeds, count, raw_columns
 
 STREAM_TABLES = [OUTBOX, *(s.table for s in STREAMS)]
+HISTORY, BALANCES, HISTORY_KEY = VERSIONED[0].table, VERSIONED[0].driver, VERSIONED[0].key
+
+
+def balance_keys(pg_url: str) -> set[tuple[str, ...]]:
+    """The (journal, account, currency) keys cala holds a balance for now."""
+    with psycopg.connect(pg_url) as conn:
+        cols = ", ".join(f"{c}::text" for c in HISTORY_KEY)
+        return {tuple(r) for r in conn.execute(f"select {cols} from {BALANCES}").fetchall()}
 
 
 def test_first_load_lands_the_seeds_exactly(full_fixtures, run, warehouse):
@@ -59,11 +67,12 @@ def test_landed_types_match_the_seed_contract(full_fixtures, run, warehouse):
         conn.close()
 
 
-def test_second_run_loads_nothing_for_the_streams(full_fixtures, run, warehouse):
+def test_second_run_loads_nothing_for_the_streams_or_the_history(full_fixtures, run, warehouse):
     run()
     s = run(verify=True)
     assert s.watermark_before == s.watermark_after == full_fixtures.outbox_max_sequence
     assert {t: s.rows_loaded[t] for t in STREAM_TABLES} == {t: 0 for t in STREAM_TABLES}
+    assert s.rows_loaded[HISTORY] == 0 and s.diverged == {}
     assert {t: s.rows_loaded[t] for t in STATE} == {t: full_fixtures.row_counts[t] for t in STATE}
     assert s.verification_failures == {}
     assert_raw_equals_seeds(warehouse["duckdb_path"])
@@ -73,31 +82,39 @@ def test_incremental_run_loads_exactly_what_the_outbox_announced(pg_url, run, wa
     """Load half the history, let "cala" write the other half, load again.
 
     The second run must land precisely the withheld rows: its outbox rows
-    are the withheld outbox rows, and (entries have one event each) its
-    entry events are the withheld entry events. Afterwards the warehouse
-    equals the full seeds, row for row.
+    are the withheld outbox rows, (entries have one event each) its entry
+    events are the withheld entry events, and its balance history rows are
+    the versions those entries wrote, read by version against the current
+    balances (some on keys that already had versions at the cutoff, most on
+    keys that did not exist yet). Afterwards the warehouse equals the full
+    seeds, row for row.
     """
     cutoff = 2600
     first = load_fixtures(pg_url, withhold_outbox_after=cutoff)
     withheld = first.withheld_counts()
     assert withheld[OUTBOX] == first.outbox_max_sequence - cutoff
     assert withheld["cala_entry_events"] > 0
+    assert withheld[HISTORY] > 0
+    header, held = first.withheld[BALANCES]
+    released = {tuple(r[header.index(c)] for c in HISTORY_KEY) for r in held}
+    at_cutoff = balance_keys(pg_url)
+    assert released - at_cutoff and released & at_cutoff  # new keys, and keys that moved on
 
     s1 = run()
     assert (s1.watermark_before, s1.watermark_after) == (0, cutoff)
     assert s1.rows_loaded[OUTBOX] == cutoff
-    for table in STREAM_TABLES:
+    assert s1.rows_loaded[HISTORY] == first.row_counts[HISTORY]
+    for table in (*STREAM_TABLES, HISTORY):
         assert count(warehouse["duckdb_path"], table) == first.row_counts[table]
 
-    for table, (header, rows) in first.withheld.items():
-        if rows:
-            insert_rows(pg_url, table, header, rows)
+    first.release()
 
     s2 = run(verify=True)
     assert (s2.watermark_before, s2.watermark_after) == (cutoff, first.outbox_max_sequence)
     assert s2.stalled_at is None and s2.abandoned == []
     assert s2.rows_loaded[OUTBOX] == withheld[OUTBOX]
     assert s2.rows_loaded["cala_entry_events"] == withheld["cala_entry_events"]
+    assert s2.rows_loaded[HISTORY] == withheld[HISTORY] and s2.diverged == {}
     # an entity announced again (an `updated`) has its earlier events
     # re-fetched and merged, so the other streams may load a few more rows
     # than were withheld, never fewer

@@ -1,15 +1,35 @@
 """What the extractor lands, and how each table is loaded.
 
-Two load paths, one per shape in es-entity's contract:
+Three load paths, one per shape in cala's schema:
 
 * **streams** (`cala_<entity>_events`): append-only, `UNIQUE(id, sequence)`.
   Loaded incrementally, driven by the outbox (see source.py), and merged on
   `(id, sequence)` so replaying is idempotent.
+* **versioned** (`cala_balance_history`): append-only, numbered versions
+  per key, with a state table (the *driver*) that holds each key's latest
+  version and is written in the same statement. The outbox announces none
+  of these writes, so it cannot drive them; the driver can. Loaded by
+  version: the watermark is, per key, the highest version the warehouse
+  already holds, and a run fetches only the versions above it. Merged on
+  `(key, version)`.
 * **state** (everything else): mutable current-state tables and cala's own
-  balance projections. Replaced whole every run. A sequence watermark is
+  balance projection. Replaced whole every run. A sequence watermark is
   wrong for these, so `replace` is the correct disposition, not a lazy one.
 
 The outbox itself is a stream keyed on its global `sequence`.
+
+A table qualifies as versioned only when all of these hold upstream: it is
+insert-only (no UPDATE, no DELETE), a version is written in the same
+transaction as the driver row that records it as latest, a key's versions
+are written in order (so a snapshot that sees version n sees 1..n), and a
+column identifies the row at a version (`row_id`) and the driver carries
+the same value for its latest version (`driver_row_id`), so a source that
+was restored or rewritten under the warehouse is detected, not merged over.
+`cala_balance_history` meets all four in cala's code (`posting/repo.rs`,
+`balance/repo.rs`: one `INSERT ... RETURNING` into history feeds the upsert
+of `cala_current_balances` in the same statement, and writers of one
+(journal, account, currency) are serialised by an advisory lock held to
+commit), and on the seeds: every key holds versions 1..latest_version.
 
 Column lists are not hard-coded: `columns()` reads information_schema at run
 time and applies one cast per type family, so a new column upstream lands
@@ -100,10 +120,51 @@ STATE: tuple[str, ...] = (
     "cala_transactions",
     "cala_entries",
     "cala_current_balances",
-    "cala_balance_history",
 )
 
-ALL_TABLES: tuple[str, ...] = (OUTBOX, *(s.table for s in STREAMS), *STATE)
+
+@dataclass(frozen=True)
+class Versioned:
+    """An append-only table of numbered versions per key, and the state table
+    (`driver`) that holds each key's latest version.
+
+    `key` + `version` is the table's unique key. `driver_version` is the
+    driver's column for the latest version written. `row_id` is the column
+    that tells one row at a version from another, and `driver_row_id` the
+    Postgres expression on the driver row that yields the same value for
+    the latest version: together they are the seam check, the proof that
+    the row the warehouse holds at its watermark is still the source's row
+    at that version (see source.py, "Versioned tables").
+    """
+
+    table: str
+    key: tuple[str, ...]
+    version: str
+    driver: str
+    driver_version: str
+    row_id: str
+    driver_row_id: str
+
+    @property
+    def primary_key(self) -> tuple[str, ...]:
+        return (*self.key, self.version)
+
+
+VERSIONED: tuple[Versioned, ...] = (
+    # cala writes `values` from the same BalanceSnapshot that fills
+    # latest_entry_id, so latest_values->>'entry_id' is the latest row's id.
+    Versioned(
+        table="cala_balance_history",
+        key=("journal_id", "account_id", "currency"),
+        version="version",
+        driver="cala_current_balances",
+        driver_version="latest_version",
+        row_id="latest_entry_id",
+        driver_row_id="latest_values ->> 'entry_id'",
+    ),
+)
+
+ALL_TABLES: tuple[str, ...] = (OUTBOX, *(s.table for s in STREAMS), *STATE, *(v.table for v in VERSIONED))
 
 
 @dataclass(frozen=True)
@@ -115,13 +176,16 @@ class Columns:
     names: tuple[str, ...]
     select_list: str
     hints: dict[str, dict[str, Any]]
+    # column -> its Postgres type name (`udt_name`: uuid, varchar, int4, ...),
+    # for casting array parameters that are compared with the column
+    pg_types: dict[str, str]
 
 
 def columns(conn: psycopg.Connection, table: str) -> Columns:
     with conn.cursor(row_factory=tuple_row) as cur:
         rows = cur.execute(
             """
-            select column_name, data_type
+            select column_name, data_type, udt_name
             from information_schema.columns
             where table_schema = current_schema() and table_name = %s
             order by ordinal_position
@@ -133,7 +197,7 @@ def columns(conn: psycopg.Connection, table: str) -> Columns:
 
     exprs: list[str] = []
     hints: dict[str, dict[str, Any]] = {}
-    for name, data_type in rows:
+    for name, data_type, _ in rows:
         quoted = f'"{name}"'
         if data_type == "timestamp with time zone":
             exprs.append(f"({quoted} at time zone 'utc') as {quoted}")
@@ -164,4 +228,4 @@ def columns(conn: psycopg.Connection, table: str) -> Columns:
         else:
             raise TypeError(f"{table}.{name}: no cast rule for Postgres type {data_type!r}")
         hints[name]["name"] = name
-    return Columns(tuple(r[0] for r in rows), ", ".join(exprs), hints)
+    return Columns(tuple(r[0] for r in rows), ", ".join(exprs), hints, {r[0]: r[2] for r in rows})
