@@ -106,7 +106,9 @@ sources:
       on-run-end appends one row per test result, one row per model built
       with its row count, and the freshness of the two source streams, keyed
       by dbt's invocation_id. Append-only; a KPI history, never a source of
-      truth for the ledger.
+      truth for the ledger. Absent where recording is off (a project that
+      installs this package without var cala_warehouse_record_quality), so
+      staging reads it through optional_source().
     schema: quality
     tables:
       - name: dbt_test_results

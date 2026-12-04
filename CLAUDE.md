@@ -35,6 +35,8 @@ balances cala itself persisted.
 - `make quality` — `dbt run --select tag:quality --no-write-json`: refresh the KPI marts from what the
   hooks recorded (a run's own results reach the marts on the next materialisation; no tests re-run).
   It leaves `target/manifest.json` alone, so the MCP server keeps the last full invocation's manifest.
+- `--vars '{cala_warehouse_record_quality: false}'` on any dbt command — the quality hooks record nothing
+  (unset, they record only when this project is the root; a consuming project opts in with `true`)
 - `TARGET=bigquery make build` — same package against BigQuery (needs credentials, see `dbt/profiles.yml`)
 - Single model: `cd dbt && uv run dbt build --select fct_entries+`
 - Single test: `cd dbt && uv run dbt test --select assert_balances_reconcile`
@@ -192,6 +194,13 @@ extract/tests/             pytest against that Postgres; needs CALA_PG_URL
   personal field must be listed in the control's `holders`.
 
 ### Quality layer rules (dbt/macros/quality.sql, stg_quality_*, tag:quality)
+- The hooks run in every project that installs this package (dbt runs package
+  hooks too), so both are gated by `quality_recording_enabled()`: var
+  `cala_warehouse_record_quality` when set, else `project_name ==
+  'cala_warehouse'`. Off means nothing is created, not even the schema;
+  `stg_quality_*` therefore read `optional_source(..., quality_columns(...))`,
+  and `quality_columns` is also what the DDL is built from. Change one table's
+  shape there and nowhere else.
 - The hooks record, they never gate. `quality_record_results` must not raise
   on a failed test or an odd result; the build's exit code already carries
   that. Keep inserts to one batched statement per table so BigQuery pays one

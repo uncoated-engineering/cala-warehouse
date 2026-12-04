@@ -13,53 +13,79 @@
   Rules: the hooks record, they never gate. Nothing here raises on a failed
   test; the build's own exit code already carries that. Inserts are batched
   (one statement per table) so the cost on BigQuery is one small job each.
+
+  Who records: by default only an invocation of this project itself. dbt
+  also runs an installed package's hooks, so a project that installs this
+  one would otherwise get a `quality` schema it never asked for, holding its
+  own tests. It opts in with vars: {cala_warehouse_record_quality: true};
+  the same var set to false switches recording off here too. When it is
+  off, nothing is created, and stg_quality_* read empty, typed relations
+  through optional_source().
 -#}
+
+{% macro quality_recording_enabled() -%}
+  {%- set flag = var('cala_warehouse_record_quality', none) -%}
+  {%- if flag is none -%}
+    {{ return(project_name == 'cala_warehouse') }}
+  {%- endif -%}
+  {{ return((flag | string | lower) in ['true', '1', 'yes']) }}
+{%- endmacro %}
 
 {% macro quality_relation(identifier) -%}
   {{ return(api.Relation.create(database=target.database, schema='quality', identifier=identifier)) }}
 {%- endmacro %}
 
+{#- The shape of the three tables, for the DDL below and for the empty
+    relation optional_source() stands in with when recording is off. -#}
+{% macro quality_columns(identifier) -%}
+  {{ return({
+    'dbt_test_results': [
+      ('invocation_id',     dbt.type_string()),
+      ('run_started_at',    dbt.type_timestamp()),
+      ('test_unique_id',    dbt.type_string()),
+      ('test_name',         dbt.type_string()),
+      ('test_kind',         dbt.type_string()),
+      ('generic_test_name', dbt.type_string()),
+      ('tested_model',      dbt.type_string()),
+      ('status',            dbt.type_string()),
+      ('failures',          dbt.type_bigint()),
+      ('execution_time_s',  dbt.type_float()),
+      ('message',           dbt.type_string()),
+      ('recorded_at',       dbt.type_timestamp()),
+    ],
+    'model_row_counts': [
+      ('invocation_id',  dbt.type_string()),
+      ('run_started_at', dbt.type_timestamp()),
+      ('model_name',     dbt.type_string()),
+      ('relation_name',  dbt.type_string()),
+      ('row_count',      dbt.type_bigint()),
+      ('recorded_at',    dbt.type_timestamp()),
+    ],
+    'source_freshness': [
+      ('invocation_id',   dbt.type_string()),
+      ('run_started_at',  dbt.type_timestamp()),
+      ('source_table',    dbt.type_string()),
+      ('max_recorded_at', dbt.type_timestamp()),
+      ('max_sequence',    dbt.type_bigint()),
+      ('lag_seconds',     dbt.type_bigint()),
+      ('recorded_at',     dbt.type_timestamp()),
+    ],
+  }[identifier]) }}
+{%- endmacro %}
+
 
 {% macro quality_ensure_tables() %}
-  {% if execute %}
+  {% if execute and quality_recording_enabled() %}
     {% do adapter.create_schema(quality_relation('dbt_test_results')) %}
-    {% call statement('quality_ensure_test_results') %}
-      create table if not exists {{ quality_relation('dbt_test_results') }} (
-          invocation_id     {{ dbt.type_string() }},
-          run_started_at    {{ dbt.type_timestamp() }},
-          test_unique_id    {{ dbt.type_string() }},
-          test_name         {{ dbt.type_string() }},
-          test_kind         {{ dbt.type_string() }},
-          generic_test_name {{ dbt.type_string() }},
-          tested_model      {{ dbt.type_string() }},
-          status            {{ dbt.type_string() }},
-          failures          {{ dbt.type_bigint() }},
-          execution_time_s  {{ dbt.type_float() }},
-          message           {{ dbt.type_string() }},
-          recorded_at       {{ dbt.type_timestamp() }}
-      )
-    {% endcall %}
-    {% call statement('quality_ensure_row_counts') %}
-      create table if not exists {{ quality_relation('model_row_counts') }} (
-          invocation_id  {{ dbt.type_string() }},
-          run_started_at {{ dbt.type_timestamp() }},
-          model_name     {{ dbt.type_string() }},
-          relation_name  {{ dbt.type_string() }},
-          row_count      {{ dbt.type_bigint() }},
-          recorded_at    {{ dbt.type_timestamp() }}
-      )
-    {% endcall %}
-    {% call statement('quality_ensure_freshness') %}
-      create table if not exists {{ quality_relation('source_freshness') }} (
-          invocation_id   {{ dbt.type_string() }},
-          run_started_at  {{ dbt.type_timestamp() }},
-          source_table    {{ dbt.type_string() }},
-          max_recorded_at {{ dbt.type_timestamp() }},
-          max_sequence    {{ dbt.type_bigint() }},
-          lag_seconds     {{ dbt.type_bigint() }},
-          recorded_at     {{ dbt.type_timestamp() }}
-      )
-    {% endcall %}
+    {% for identifier in ['dbt_test_results', 'model_row_counts', 'source_freshness'] %}
+      {% call statement('quality_ensure_' ~ identifier) %}
+        create table if not exists {{ quality_relation(identifier) }} (
+          {%- for name, type in quality_columns(identifier) %}
+            {{ name }} {{ type }}{% if not loop.last %},{% endif %}
+          {%- endfor %}
+        )
+      {% endcall %}
+    {% endfor %}
     {# statement() opens a transaction; a hook whose rendered SQL is empty
        never commits it, so commit here. #}
     {% do adapter.commit() %}
@@ -117,7 +143,7 @@
 
 
 {% macro quality_record_results(results) %}
-  {% if execute %}
+  {% if execute and quality_recording_enabled() %}
     {% set started = quality_utc_text(run_started_at) %}
     {% set now = modules.datetime.datetime.now(modules.pytz.utc).strftime('%Y-%m-%d %H:%M:%S.%f') %}
 

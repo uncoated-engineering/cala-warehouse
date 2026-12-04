@@ -7,9 +7,10 @@
 -- sequence) and the lag from that to the invocation's start. recorded_at is
 -- caller-supplied on es-entity tables, so backdated events inflate the lag;
 -- the outbox's own recorded_at defaults to now() and is the better signal.
+-- Empty where recording is off (see stg_quality_test_results).
 with source as (
 
-    select * from {{ source('quality', 'source_freshness') }}
+    select * from {{ optional_source('quality', 'source_freshness', quality_columns('source_freshness')) }}
 
 ),
 

@@ -4,9 +4,12 @@
 --
 -- What the on-run-end hook (macros/quality.sql) recorded for every test
 -- dbt ran: its status, how many rows it returned, how long it took.
+-- Read through optional_source: where recording is off (a project that
+-- installs this package without cala_warehouse_record_quality) the table
+-- never exists, and this model and its marts build empty.
 with source as (
 
-    select * from {{ source('quality', 'dbt_test_results') }}
+    select * from {{ optional_source('quality', 'dbt_test_results', quality_columns('dbt_test_results')) }}
 
 ),
 

@@ -466,7 +466,7 @@ is the literal job of *suivre et améliorer les indicateurs de performance et
 les processus de gestion de la qualité*.
 
 Nothing new runs. Two hooks in `dbt/macros/quality.sql` make every dbt
-invocation record itself, on every target:
+invocation of this project record itself, on every target:
 
 - `on-run-start` creates `quality.dbt_test_results`, `quality.model_row_counts`
   and `quality.source_freshness` if they are missing;
@@ -476,6 +476,24 @@ invocation record itself, on every target:
   everything hangs off, `cala_entry_events` and the outbox, the newest
   `recorded_at`, the highest outbox sequence, and the lag from that to the
   run's start.
+
+Who records is the var `cala_warehouse_record_quality`. Unset, the hooks
+record only when this project is the one dbt runs (`project_name ==
+'cala_warehouse'`). dbt also runs an installed package's hooks, and a project
+that installs this one should not find a `quality` schema it never asked
+for, holding its own tests. Such a project opts in with:
+
+```yaml
+# the consuming project's dbt_project.yml
+vars:
+  cala_warehouse_record_quality: true
+```
+
+`--vars '{cala_warehouse_record_quality: false}'` switches recording off
+here as well. While it is off nothing is created: the `stg_quality_*` models
+read empty, typed relations through `optional_source()` (as
+`stg_cala_erasures` does for the erasure log), so the build stays green and
+the KPI marts are empty.
 
 Three marts, tagged `quality`, turn the rows into KPIs tracked over time:
 
