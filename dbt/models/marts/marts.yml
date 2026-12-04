@@ -349,6 +349,58 @@ models:
           arguments:
             combination: [account_set_id, member_id, path]
 
+  - name: dim_account_set_members_history
+    description: >
+      The membership closure over time; one row per (account_set_id,
+      member_id, path, valid_from_sequence). A path holds from the outbox
+      change that put its last edge in place until the first change that took
+      one out: the intersection of its edges' intervals. Placed on the outbox
+      sequence, which orders membership changes against postings the way
+      cala applied them; recorded_at bounds are carried for reading. The
+      is_current rows are dim_account_set_members.
+    config:
+      meta:
+        grain: [account_set_id, member_id, path, valid_from_sequence]
+    columns:
+      - name: account_set_id
+        description: The ancestor set.
+        tests: [not_null]
+      - name: member_id
+        description: An account or set underneath it while the interval holds.
+        tests: [not_null]
+      - name: member_kind
+        description: "account | account_set."
+        tests:
+          - accepted_values: {arguments: {values: [account, account_set]}}
+      - name: depth
+        description: Number of edges from the set to the member; 1 for direct members.
+        tests:
+          - dbt_utils_free_at_least: {arguments: {value: 1}}
+      - name: path
+        description: "'>'-joined ids from the set down to the member."
+      - name: valid_from_sequence
+        description: >
+          Outbox sequence of the add that completed the path (the latest add
+          along it). Entries announced after it roll into the set.
+        tests: [not_null]
+      - name: valid_to_sequence
+        description: >
+          Outbox sequence of the first remove along the path after it opened;
+          null while the path holds. Entries announced after it do not roll in.
+      - name: valid_from
+        description: recorded_at of the change at valid_from_sequence (operation clock, transaction start).
+      - name: valid_to
+        description: >
+          recorded_at of the change at valid_to_sequence; null while the path
+          holds. Can precede valid_from where the two changes' clocks are
+          inverted; the sequence bounds are the exact ones.
+      - name: is_current
+        description: valid_to_sequence is null. These rows equal dim_account_set_members.
+    tests:
+      - dbt_utils_free_unique_combination:
+          arguments:
+            combination: [account_set_id, member_id, path, valid_from_sequence]
+
   - name: fct_erasures
     description: >
       One row per erasure request: the auditable record of what was erased,
