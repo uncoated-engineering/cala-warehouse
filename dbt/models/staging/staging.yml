@@ -113,6 +113,24 @@ models:
           arguments:
             combination: [entry_id, sequence]
 
+  - name: stg_cala_entry_announcements
+    description: >
+      One row per entry_created outbox event: the entry's position in cala's
+      posting order. The outbox sequence orders a posting against the
+      membership changes of its account, which entry recorded_at cannot.
+    config:
+      meta:
+        grain: [outbox_sequence]
+    columns:
+      - name: outbox_sequence
+        description: The outbox sequence of the announcement. Strictly increasing in insert order.
+        tests: [unique, not_null]
+      - name: entry_id
+        description: The entry announced.
+        tests: [unique, not_null]
+      - name: recorded_at
+        description: The outbox row's recorded_at, the operation clock of the posting. Backdated with the entry when the entry is.
+
   - name: stg_cala_balances
     description: >
       cala's own balance projection, unpivoted from cala_current_balances to
