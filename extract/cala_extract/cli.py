@@ -4,8 +4,11 @@
 
 No orchestrator: run it from cron, Dagster, a GitHub Action, or by hand.
 Every run is idempotent, so running it twice is safe and the second run
-loads nothing for the streams. After the load, every run honours the forget
-events it landed and re-applies the erasures on record (see erasure.py).
+loads nothing for the streams or the balance history. After the load, every
+run honours the forget events it landed and re-applies the erasures on
+record (see erasure.py). The exit status is 1 when --verify finds a count
+that differs from the snapshot or a balance history that diverged from the
+source (restored or rewritten under the warehouse; see source.py).
 """
 
 from __future__ import annotations

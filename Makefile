@@ -103,7 +103,8 @@ mcp-test:
 # `make extract` lands the raw tables where dbt seeds would have put them, so
 # do not mix the two in one DuckDB file: `make clean` first when switching.
 # Every run is idempotent; the streams are loaded incrementally from the
-# outbox watermark, the state tables are replaced. See extract/cala_extract/.
+# outbox watermark, the balance history by version against the current
+# balances, the state tables are replaced. See extract/cala_extract/.
 extract:
 	uv run cala-extract --verify $(EXTRACT_FLAGS)
 
