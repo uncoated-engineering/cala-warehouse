@@ -8,6 +8,7 @@ every identifier in the SQL they build comes from the manifest.
 from __future__ import annotations
 
 import datetime as dt
+import json
 from pathlib import Path
 from typing import Any
 
@@ -348,6 +349,258 @@ def explain_account_balance(
             result["note"] = f"no entries on ({account_id}, {currency}, {layer})"
             if cala_rows:
                 result["cala"] = list(cala_rows.values())
+    return result
+
+
+# ------------------------------------------------------ explain transaction
+
+# Fields a template entry may state as a CEL constant, and that a posted line
+# is checked against. description and metadata are left out: they are
+# personal fields an erasure may have nulled on the line.
+_TEMPLATE_CONSTANTS = ("entry_type", "account_id", "layer", "direction", "currency", "units")
+_TEMPLATE_ENTRY_FIELDS = (
+    "entry_type", "account_id", "layer", "direction", "units", "currency", "description", "metadata",
+)
+_TEMPLATE_TX_FIELDS = ("journal_id", "effective", "correlation_id", "external_id", "description", "metadata")
+
+MATCH_RULE = (
+    "position: cala builds a transaction by walking its template's entries in order and gives the "
+    "n-th one entry_sequence n, so a line is matched to the template entry at position = its "
+    "entry_sequence, in the template version the transaction was posted with. The match is then "
+    "checked: every field the template states as a CEL constant (entry_type, account_id, layer, "
+    "direction, currency, units) must equal the posted value; a field computed from params is not "
+    "checkable (null in `checks`). A line with no template entry at its position, or with a "
+    "constant that disagrees, is reported in unmatched_lines and never paired by a guess."
+)
+
+
+def explain_transaction(
+    transaction_id: str,
+    *,
+    manifest_path: Path | str = DEFAULT_MANIFEST,
+    duckdb_path: Path | str = DEFAULT_DUCKDB,
+) -> dict[str, Any]:
+    """A transaction, the template version that produced it, and its posted
+    lines in posting order, each matched to the template entry it came from,
+    with debit and credit totals per (currency, layer).
+
+    `transaction` is the fct_transactions row. `template` is the
+    dim_tx_templates version the transaction was posted with: code,
+    description, params, and the transaction-level and entry-level CEL
+    expressions exactly as written. `lines` come from fct_entries, with the
+    account's current code and name from dim_accounts, units as exact decimal
+    strings. Each line is matched by position (see `match_rule`); lines and
+    template entries that do not pair up are listed, never guessed.
+
+    cala does not record the template version on a transaction;
+    fct_transactions attributes it (the only version, or the one valid at
+    created_at). Posted values come only from the transaction and its
+    entries, so a field an erasure nulled stays null here; a template
+    expression is the rule, not the value. Raises for an unknown id or a
+    transaction whose template is not in the warehouse.
+    """
+    manifest = _manifest(manifest_path)
+    txs = manifest.model("fct_transactions")
+    entries = manifest.model("fct_entries")
+    accounts = manifest.model("dim_accounts")
+    templates = manifest.model("dim_tx_templates")
+    template_entries = manifest.model("dim_tx_template_entries")
+    erased = manifest.model("fct_erasures")
+
+    header_cols = ["transaction_id", "journal_id", "tx_template_id", "tx_template_version", "external_id",
+                   "correlation_id", "effective_date", "description", "metadata", "version", "event_count",
+                   "entry_count", "currency_count", "layer_count", "account_count", "is_balanced",
+                   "created_at", "modified_at"]
+    txs.require(*header_cols)
+    tx_expr_cols = [f"tx_{f}_expr" for f in _TEMPLATE_TX_FIELDS]
+    template_cols = ["template_version", "cala_version", "code", "description", "metadata",
+                     "param_definitions", *tx_expr_cols, "entry_count", "valid_from", "valid_to", "is_current"]
+    templates.require("tx_template_id", *template_cols)
+    entry_expr_cols = [f"{f}_expr" for f in _TEMPLATE_ENTRY_FIELDS]
+    template_entries.require("tx_template_id", "template_version", "entry_position", *entry_expr_cols,
+                             *(f"{f}_literal" for f in _TEMPLATE_CONSTANTS))
+    posted_cols = ["layer", "direction", "units", "currency", "entry_type", "description", "metadata"]
+    entries.require("transaction_id", "entry_sequence", "entry_id", "account_id", "debit_units",
+                    "credit_units", *posted_cols, *_TEMPLATE_CONSTANTS)
+    accounts.require("account_id", "code", "name", "is_current")
+    erased.require("entity_kind", "entity_id")
+
+    checks_sql = ",\n".join(
+        f"case when te.{template_entries.col(f + '_literal')} is null then null "
+        f"else te.{template_entries.col(f + '_literal')} = e.{entries.col(f)} end as check_{f}"
+        for f in _TEMPLATE_CONSTANTS
+    )
+
+    with open_warehouse(duckdb_path) as wh:
+        header = wh.one(
+            f"select {_select_list(txs, *header_cols)} from {txs.relation_name} "
+            f"where {txs.col('transaction_id')} = ?",
+            [transaction_id],
+        )
+        if header is None:
+            raise ValueError(
+                f"transaction {transaction_id!r} is not in {txs.name}; pass a cala transaction id "
+                f"(UUID), e.g. from {entries.name}.transaction_id"
+            )
+        template_id = header["tx_template_id"]
+        if template_id is None:
+            raise ValueError(
+                f"transaction {transaction_id!r} has no tx_template_id in {txs.name}, so there is "
+                "no template to explain it with"
+            )
+        versions = wh.query(
+            f"select {_select_list(templates, 'template_version', 'valid_from', 'valid_to', 'is_current')} "
+            f"from {templates.relation_name} where {templates.col('tx_template_id')} = ? "
+            f"order by {templates.col('template_version')}",
+            [template_id],
+        )
+        if not versions:
+            raise ValueError(
+                f"transaction {transaction_id!r} was posted with template {template_id!r}, which is not "
+                f"in {templates.name}: cala_tx_template_events was not landed for it"
+            )
+        version = header["tx_template_version"]
+        template = wh.one(
+            f"select {_select_list(templates, *template_cols)} from {templates.relation_name} "
+            f"where {templates.col('tx_template_id')} = ? and {templates.col('template_version')} = ?",
+            [template_id, version],
+        )
+        template_lines = wh.query(
+            f"select {_select_list(template_entries, 'entry_position', *entry_expr_cols)} "
+            f"from {template_entries.relation_name} "
+            f"where {template_entries.col('tx_template_id')} = ? and {template_entries.col('template_version')} = ? "
+            f"order by {template_entries.col('entry_position')}",
+            [template_id, version],
+        )
+        lines = wh.query(
+            f"""
+            select
+                e.{entries.col('entry_sequence')}                       as position,
+                {_select_list(entries, 'entry_id', 'account_id', alias='e')},
+                a.{accounts.col('code')}                                as account_code,
+                a.{accounts.col('name')}                                as account_name,
+                {_select_list(entries, *posted_cols, alias='e')},
+                te.{template_entries.col('entry_position')}              as template_entry_position,
+                {checks_sql}
+            from {entries.relation_name} as e
+            left join {accounts.relation_name} as a
+                on  a.{accounts.col('account_id')} = e.{entries.col('account_id')}
+                and a.{accounts.col('is_current')}
+            left join {template_entries.relation_name} as te
+                on  te.{template_entries.col('tx_template_id')} = ?
+                and te.{template_entries.col('template_version')} = ?
+                and te.{template_entries.col('entry_position')} = e.{entries.col('entry_sequence')}
+            where e.{entries.col('transaction_id')} = ?
+            order by e.{entries.col('entry_sequence')}, e.{entries.col('entry_id')}
+            """,
+            [template_id, version, transaction_id],
+        )
+        totals = wh.query(
+            f"""
+            select
+                {entries.col('currency')},
+                {entries.col('layer')},
+                count(*)                                                as entry_count,
+                sum({entries.col('debit_units')})                       as total_debits,
+                sum({entries.col('credit_units')})                      as total_credits,
+                sum({entries.col('debit_units')}) - sum({entries.col('credit_units')}) as difference,
+                sum({entries.col('debit_units')}) = sum({entries.col('credit_units')}) as is_balanced
+            from {entries.relation_name}
+            where {entries.col('transaction_id')} = ?
+            group by 1, 2
+            order by 1, 2
+            """,
+            [transaction_id],
+        )
+        ids = [transaction_id, *(ln["entry_id"] for ln in lines), *{ln["account_id"] for ln in lines}]
+        erasures_on_record = wh.query(
+            f"select distinct {_select_list(erased, 'entity_kind', 'entity_id')} from {erased.relation_name} "
+            f"where {erased.col('entity_id')} in ({', '.join('?' for _ in ids)}) "
+            f"order by {erased.col('entity_kind')}, {erased.col('entity_id')}",
+            ids,
+        )
+
+    unmatched_lines = []
+    for line in lines:
+        checks = {f: line.pop(f"check_{f}") for f in _TEMPLATE_CONSTANTS}
+        differing = [f for f, ok in checks.items() if ok is False]
+        if line["template_entry_position"] is None:
+            status = "unmatched"
+            reason = (
+                "no template version attributed to the transaction" if version is None
+                else f"template version {version} has no entry at position {line['position']}"
+            )
+        elif differing:
+            status = "contradicted"
+            reason = f"the template entry at position {line['position']} states {differing} as constants that differ from the line"
+        else:
+            status, reason = "matched", None
+        line["match"] = {"status": status, "checks": checks, **({"reason": reason} if reason else {})}
+        if status != "matched":
+            unmatched_lines.append({"position": line["position"], "entry_id": line["entry_id"],
+                                    "status": status, "reason": reason})
+    posted_positions = {ln["position"] for ln in lines}
+    unmatched_template_entries = [t["entry_position"] for t in template_lines
+                                  if t["entry_position"] not in posted_positions]
+
+    if template is None:
+        template_out: dict[str, Any] = {
+            "tx_template_id": template_id,
+            "template_version": None,
+            "versions": versions,
+            "note": (
+                "no version of this template was valid at the transaction's created_at (a "
+                "caller-supplied clock?), so the lines cannot be matched; see versions"
+            ),
+        }
+    else:
+        template_out = {
+            "tx_template_id": template_id,
+            "code": template["code"],
+            "template_version": template["template_version"],
+            "cala_version": template["cala_version"],
+            "description": template["description"],
+            "metadata": template["metadata"],
+            "params": json.loads(template["param_definitions"]) if template["param_definitions"] else [],
+            "transaction": {f: template[f"tx_{f}_expr"] for f in _TEMPLATE_TX_FIELDS},
+            "entries": [
+                {"position": t["entry_position"], **{f: t[f"{f}_expr"] for f in _TEMPLATE_ENTRY_FIELDS}}
+                for t in template_lines
+            ],
+            "entry_count": template["entry_count"],
+            "valid_from": template["valid_from"],
+            "valid_to": template["valid_to"],
+            "is_current": template["is_current"],
+            "version_count": len(versions),
+            "version_attribution": (
+                "the template's only version" if len(versions) == 1
+                else "the version valid at the transaction's created_at (cala does not record it)"
+            ),
+        }
+
+    result: dict[str, Any] = {
+        "transaction_id": transaction_id,
+        "transaction": header,
+        "template": template_out,
+        "match_rule": MATCH_RULE,
+        "lines": lines,
+        "all_lines_matched": bool(lines) and not unmatched_lines and not unmatched_template_entries,
+        "unmatched_lines": unmatched_lines,
+        "unmatched_template_entries": unmatched_template_entries,
+        "totals": totals,
+        "totals_grain": ["currency", "layer"],
+        "is_balanced": all(t["is_balanced"] for t in totals) if totals else None,
+        "erased_entities": erasures_on_record,
+        "source": (
+            f"{txs.name}; template from {templates.name} and {template_entries.name}; lines from "
+            f"{entries.name} with names from {accounts.name} (current row); erasures from {erased.name}"
+        ),
+    }
+    if erasures_on_record:
+        result["note"] = (
+            "some of these entities were erased: their personal fields (description, external_id, "
+            "metadata, account name) are null on purpose, not missing"
+        )
     return result
 
 

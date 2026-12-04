@@ -94,7 +94,10 @@ dbt/models/staging/        one model per entity event stream; unpacks event JSON
         │                  into typed columns, keeps `context` for audit lineage
 dbt/models/marts/          dims, facts, and the trial balance report;
         │                  dim_account_set_members (closure now) and
-        │                  dim_account_set_members_history (closure over outbox sequence)
+        │                  dim_account_set_members_history (closure over outbox sequence);
+        │                  dim_tx_templates / dim_tx_template_entries: every template
+        │                  version and its entries as CEL source, constants parsed
+        │                  (dbt/macros/cel.sql); fct_transactions.tx_template_version
         │
 dbt/tests/                 singular tests = the accounting controls
         │
@@ -106,9 +109,10 @@ mcp/cala_mcp/              MCP server over dbt/target/manifest.json + the DuckDB
   manifest.py              Manifest / Relation: models, columns, grain, lineage; require() gate
   db.py                    read-only DuckDB connection; Decimal -> exact string
   tools.py                 describe_model, list_models, trial_balance,
-                           explain_account_balance, reconcile, erasures, quality_kpis
-                           as plain functions; _set_rollup: the set control's warehouse
-                           side, current closure or (as_of) membership at each posting
+                           explain_account_balance, explain_transaction, reconcile,
+                           erasures, quality_kpis as plain functions; _set_rollup: the
+                           set control's warehouse side, current closure or (as_of)
+                           membership at each posting
   server.py                MCPServer registration, ToolError mapping, stdio entrypoint
 mcp/tests/                 pytest over the built warehouse (no fixtures of its own)
 
@@ -127,11 +131,12 @@ extract/tests/             pytest against that Postgres; needs CALA_PG_URL
 | test | invariant |
 |---|---|
 | `assert_debits_equal_credits` | per (transaction, currency), Σ debit units = Σ credit units |
-| `assert_debits_equal_credits_per_layer` | same per (transaction, currency, layer); undocumented in cala, holds empirically |
+| `assert_debits_equal_credits_per_layer` | same per (transaction, currency, layer); undocumented in cala, enforced by its `prep_entries` |
 | `assert_no_sequence_gaps` | per entity id, sequence = 1..n on every staged stream (completeness) |
 | `assert_balances_reconcile` | `fct_account_balances` = `stg_cala_balances` on the full grain, exact decimals |
 | `assert_account_set_balances_reconcile` | cala's set balances = rollup through `dim_account_set_members`, scoped to the set's journal |
 | `assert_erased_entities_hold_no_personal_data` | for every entity in `stg_cala_erasures`, no personal field holds a value in staging, the marts that carry it, the raw state tables or the outbox payloads |
+| `assert_entries_match_their_template` | per transaction, lines and the entries of the template version it was posted with pair one-to-one on `entry_sequence = entry_position`, and every constant the template states equals the posted value |
 | `assert_membership_history_matches_current_closure` | the open intervals of `dim_account_set_members_history` = `dim_account_set_members` on (set, member, path), same kind and depth, one open interval per path |
 
 ### Things that are easy to get wrong here
@@ -160,6 +165,15 @@ extract/tests/             pytest against that Postgres; needs CALA_PG_URL
   start: concurrent postings to one balance make a version dated before a lower
   one. An as-of cutoff inside that window mismatches on recorded_at; that is the
   axis, not a bug (README "Finding: as-of reconciliation and backdated entries").
+- A tx template's version is its event `sequence` (what cala's posting path
+  checks), not `values.version` (hardcoded 1). A transaction records only
+  `tx_template_id`; `fct_transactions.tx_template_version` attributes the
+  version (the only one, else the one valid at `created_at`).
+- A posted line comes from the template entry at its position: cala gives the
+  n-th template entry `sequence` n. Match on `entry_sequence = entry_position`,
+  never on `entry_type` (unique per template only by convention). Template
+  fields are CEL source; `cel_literal()` recognises constants and returns null
+  for anything computed. Never evaluate CEL in the warehouse.
 
 ### Extractor rules (extract/)
 - The cursor is the outbox `sequence`, never `recorded_at` (caller-supplied
@@ -211,6 +225,10 @@ extract/tests/             pytest against that Postgres; needs CALA_PG_URL
 - `stg_cala_entries` re-selects erased entry ids on every incremental run;
   the other staging models are views and need nothing. A mart that carries a
   personal field must be listed in the control's `holders`.
+- Tx templates are not in `KINDS`: a template is a posting rule shared by every
+  transaction posted with it, CEL source, not an entity's values. A tool that
+  shows a template next to a transaction takes posted values only from the
+  transaction and its entries, so an erased field stays null.
 
 ### Quality layer rules (dbt/macros/quality.sql, stg_quality_*, tag:quality)
 - The hooks run in every project that installs this package (dbt runs package

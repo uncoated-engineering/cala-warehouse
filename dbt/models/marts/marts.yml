@@ -87,6 +87,17 @@ models:
         description: Journal the transaction posted in.
       - name: tx_template_id
         description: Template the transaction was built from.
+        tests:
+          - relationships:
+              arguments:
+                to: ref('dim_tx_templates')
+                field: tx_template_id
+      - name: tx_template_version
+        description: >
+          The template version (dim_tx_templates.template_version) the
+          transaction was posted with. cala does not record it on the
+          transaction: it is the template's only version, or else the version
+          valid at created_at. Null when none was valid then.
       - name: external_id
         description: Caller-supplied external id, if any.
       - name: correlation_id
@@ -400,6 +411,134 @@ models:
       - dbt_utils_free_unique_combination:
           arguments:
             combination: [account_set_id, member_id, path, valid_from_sequence]
+
+  - name: dim_tx_templates
+    description: >
+      SCD-2 tx template history, one row per template version. A template is
+      cala's posting rule; every definition field is CEL source, kept as
+      written. template_version is the event sequence, the version cala's
+      posting path checks and posts with; cala's API writes one per
+      template, so a second version only exists where the table was written
+      to directly (one fixture template, from cala's own cache test).
+      Templates carry no personal data of a data subject (see README,
+      "Templates are not personal data").
+    config:
+      meta:
+        grain: [tx_template_id, template_version]
+    columns:
+      - name: tx_template_id
+        description: cala tx template id.
+        tests: [not_null]
+      - name: template_version
+        description: Event sequence that opened this version (1..n). What fct_transactions.tx_template_version points at.
+        tests:
+          - not_null
+          - dbt_utils_free_at_least: {arguments: {value: 1}}
+      - name: cala_version
+        description: values.version from the event; cala hardcodes 1, so it does not tell versions apart.
+      - name: code
+        description: Template code, unique per template; what a posting call names.
+        tests: [not_null]
+      - name: description
+        description: Plain-text template description (not CEL).
+      - name: metadata
+        description: Template metadata as a JSON string (not CEL).
+      - name: param_definitions
+        description: "JSON array of {name, type, default, description}; `default` is CEL."
+      - name: tx_journal_id_expr
+        description: CEL for the posted transaction's journal_id.
+      - name: tx_effective_expr
+        description: CEL for the posted transaction's effective date.
+      - name: tx_correlation_id_expr
+        description: CEL for the posted transaction's correlation_id; null when the template sets none.
+      - name: tx_external_id_expr
+        description: CEL for the posted transaction's external_id; null when the template sets none.
+      - name: tx_description_expr
+        description: CEL for the posted transaction's description; null when the template sets none.
+      - name: tx_metadata_expr
+        description: CEL for the posted transaction's metadata; null when the template sets none.
+      - name: entry_count
+        description: Entries in this version; every transaction posted with it has exactly this many lines.
+      - name: valid_from
+        description: recorded_at of the event that opened the version.
+      - name: valid_to
+        description: recorded_at of the next version's event, null for the current version.
+      - name: is_current
+        description: valid_to is null. The version cala would post with now.
+      - name: event_context
+        description: es-entity context of the event; always null for templates.
+    tests:
+      - dbt_utils_free_unique_combination:
+          arguments:
+            combination: [tx_template_id, template_version]
+      - dbt_utils_free_scd2_single_current:
+          arguments:
+            key_column: tx_template_id
+
+  - name: dim_tx_template_entries
+    description: >
+      One row per entry of every template version, in posting order. cala
+      gives the line built from the n-th entry sequence n, so entry_position
+      = fct_entries.entry_sequence: the matching rule of explain_transaction
+      and assert_entries_match_their_template. `*_expr` is the CEL source;
+      `*_literal` its value when the source is one constant, in fct_entries'
+      form, null when the field is computed from params.
+    config:
+      meta:
+        grain: [tx_template_id, template_version, entry_position]
+    columns:
+      - name: tx_template_id
+        description: cala tx template id.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_tx_templates')
+                field: tx_template_id
+      - name: template_version
+        description: The dim_tx_templates version the entry belongs to.
+        tests: [not_null]
+      - name: entry_position
+        description: 1-based position in the template's entries array; the entry_sequence of the line it produces.
+        tests:
+          - not_null
+          - dbt_utils_free_at_least: {arguments: {value: 1}}
+      - name: entry_type_expr
+        description: CEL for the line's entry_type.
+      - name: account_id_expr
+        description: CEL for the account the line posts to, usually a param (params.sender).
+      - name: layer_expr
+        description: CEL for the layer (SETTLED, PENDING, ENCUMBRANCE or a param).
+      - name: direction_expr
+        description: CEL for the direction (DEBIT, CREDIT or a param).
+      - name: units_expr
+        description: CEL for the amount, e.g. decimal('100') or params.amount.
+      - name: currency_expr
+        description: CEL for the currency, e.g. 'USD' or params.currency.
+      - name: description_expr
+        description: CEL for the line's description; null when the template sets none.
+      - name: metadata_expr
+        description: CEL for the line's metadata; null when the template sets none.
+      - name: entry_type_literal
+        description: The entry_type when entry_type_expr is a constant, else null.
+      - name: account_id_literal
+        description: The account id when account_id_expr is a constant uuid('...'), lowercased; else null.
+      - name: layer_literal
+        description: "settled | pending | encumbrance when layer_expr is a constant, else null."
+        tests:
+          - accepted_values: {arguments: {values: [settled, pending, encumbrance]}}
+      - name: direction_literal
+        description: "debit | credit when direction_expr is a constant, else null."
+        tests:
+          - accepted_values: {arguments: {values: [debit, credit]}}
+      - name: units_literal
+        description: The amount when units_expr is a constant decimal('...'), DECIMAL(38,18); else null.
+      - name: currency_literal
+        description: The currency code when currency_expr is a constant string, else null.
+    tests:
+      - dbt_utils_free_unique_combination:
+          arguments:
+            combination: [tx_template_id, template_version, entry_position]
 
   - name: fct_erasures
     description: >
