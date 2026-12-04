@@ -6,10 +6,20 @@ previous builds. CI runs `make test && make quality` after `make build`
 build leaves the marts empty and the row-level assertions skip.
 """
 
+import json
+from pathlib import Path
+
 import duckdb
 import pytest
 
 from cala_mcp.tools import describe_model, quality_kpis
+
+
+def singular_tests_in_manifest(manifest_path) -> int:
+    """The controls: test nodes without test_metadata, the same rule the hook
+    uses for test_kind = 'singular'."""
+    nodes = json.loads(Path(manifest_path).read_text())["nodes"].values()
+    return sum(1 for n in nodes if n["resource_type"] == "test" and not n.get("test_metadata"))
 
 
 def test_quality_marts_document_every_physical_column(paths):
@@ -42,7 +52,10 @@ def test_latest_recorded_build_passed_every_control(paths, duckdb_path):
     assert latest["invocation_id"] == result["latest_invocation_id"]
     # pass_rate is a ratio, not an amount: a float on DuckDB, in [0, 1]
     assert 0 <= float(latest["pass_rate"]) <= 1
-    assert latest["controls_run"] >= 5
+    controls = singular_tests_in_manifest(paths["manifest_path"])
+    assert controls > 0
+    assert latest["controls_run"] == controls
+    assert latest["controls_passed"] == controls
     assert latest["all_controls_passed"] is True
     assert result["latest_not_passed_tests"] == []
     assert latest["outbox_max_sequence"] == 5207
