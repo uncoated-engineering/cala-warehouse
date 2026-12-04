@@ -95,6 +95,8 @@ fixtures/seed/*.csv (dbt seeds)┤   (local / CI path)
 dbt/models/staging/        one model per entity event stream; unpacks event JSON
         │                  into typed columns, keeps `context` for audit lineage
 dbt/models/marts/          dims, facts, and the trial balance report;
+        │                  dim_account_set_members (closure now) and
+        │                  dim_account_set_members_history (closure over outbox sequence);
         │                  dim_tx_templates / dim_tx_template_entries: every template
         │                  version and its entries as CEL source, constants parsed
         │                  (dbt/macros/cel.sql); fct_transactions.tx_template_version
@@ -110,7 +112,9 @@ mcp/cala_mcp/              MCP server over dbt/target/manifest.json + the DuckDB
   db.py                    read-only DuckDB connection; Decimal -> exact string
   tools.py                 describe_model, list_models, trial_balance,
                            explain_account_balance, explain_transaction, reconcile,
-                           erasures, quality_kpis as plain functions
+                           erasures, quality_kpis as plain functions; _set_rollup: the
+                           set control's warehouse side, current closure or (as_of)
+                           membership at each posting
   server.py                MCPServer registration, ToolError mapping, stdio entrypoint
 mcp/tests/                 pytest over the built warehouse (no fixtures of its own)
 
@@ -139,6 +143,7 @@ extract/tests/             pytest against that Postgres; needs CALA_PG_URL
 | `assert_account_set_balances_reconcile` | cala's set balances = rollup through `dim_account_set_members`, scoped to the set's journal |
 | `assert_erased_entities_hold_no_personal_data` | for every entity in `stg_cala_erasures`, no personal field holds a value in staging, the marts that carry it, the raw state tables or the outbox payloads |
 | `assert_entries_match_their_template` | per transaction, lines and the entries of the template version it was posted with pair one-to-one on `entry_sequence = entry_position`, and every constant the template states equals the posted value |
+| `assert_membership_history_matches_current_closure` | the open intervals of `dim_account_set_members_history` = `dim_account_set_members` on (set, member, path), same kind and depth, one open interval per path |
 
 ### Things that are easy to get wrong here
 - Account-set membership is NOT in `cala_account_set_events`; it only exists on
@@ -151,8 +156,24 @@ extract/tests/             pytest against that Postgres; needs CALA_PG_URL
 - `layer` and `direction` arrive PascalCase in event JSON (`Settled`) but
   lowercase in Postgres enums; staging lowercases them.
 - `context` is null in the fixtures (cala's tests set none). Keep the column anyway.
+- A membership change never moves a set balance: cala refuses to add or remove
+  a member with balance history in the set's journal (`MemberHasBalanceHistory`,
+  since cala 0.15.0; older cala posted `ACCOUNT_SET_ADD_MEMBER_*` /
+  `_REMOVE_MEMBER_*` entries to the set's account instead). A posting rolls into
+  the sets its account is in when it is posted. So an as-of set rollup attributes
+  each entry by the membership at its `fct_entries.outbox_sequence`, not at the
+  cutoff and not at the entry's `recorded_at` (backdatable).
+- Order membership and postings by outbox sequence, never by `recorded_at`.
+  `dim_account_set_members_history` intervals are `[valid_from_sequence,
+  valid_to_sequence)`; its `valid_from` / `valid_to` are the operation clock of
+  the two changes and can be inverted (valid at no instant on that axis).
 - `cala_balance_history` is never announced on the outbox and its `recorded_at`
   is `NOW()`: neither can drive it. `cala_current_balances.latest_version` can.
+- `cala_balance_history` versions are in lock order but dated at transaction
+  start (`NOW()`): concurrent postings to one balance make a version dated
+  before a lower one. An as-of cutoff inside that window mismatches on
+  recorded_at; that is the axis, not a bug (README "Finding: as-of
+  reconciliation and backdated entries").
 - A tx template's version is its event `sequence` (what cala's posting path
   checks), not `values.version` (hardcoded 1). A transaction records only
   `tx_template_id`; `fct_transactions.tx_template_version` attributes the
