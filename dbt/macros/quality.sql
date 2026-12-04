@@ -56,7 +56,7 @@
           source_table    {{ dbt.type_string() }},
           max_recorded_at {{ dbt.type_timestamp() }},
           max_sequence    {{ dbt.type_bigint() }},
-          lag_seconds     {{ dbt.type_float() }},
+          lag_seconds     {{ dbt.type_bigint() }},
           recorded_at     {{ dbt.type_timestamp() }}
       )
     {% endcall %}
@@ -201,7 +201,7 @@
               ~ quality_str(source_table) ~ ", "
               ~ quality_ts(row[0].strftime('%Y-%m-%d %H:%M:%S.%f') if row[0] is not none else none) ~ ", "
               ~ quality_num(row[1], dbt.type_bigint()) ~ ", "
-              ~ quality_num(row[2], dbt.type_float()) ~ ", " ~ quality_ts(now) ~ ")"
+              ~ quality_num(row[2], dbt.type_bigint()) ~ ", " ~ quality_ts(now) ~ ")"
             ) %}
           {% endif %}
         {% endif %}
