@@ -12,7 +12,7 @@ from raw double-entry lines and proves it equals what cala itself persisted.
 
 ```sh
 make install   # uv sync
-make build     # dbt seed, then dbt build: 17 seeds, 27 models, 135 tests, ~10s
+make build     # dbt seed, then dbt build: 17 seeds, 27 models, 136 tests, ~10s
 make mcp       # read-only MCP server (stdio) over the marts; see "MCP server" below
 make extract   # land the same 17 tables from a live cala Postgres; see "Extraction" below
 make erase ARGS="account <uuid> --reason DSAR-42 --with-entries"   # see "Erasure propagation"
@@ -30,6 +30,7 @@ after running cala's integration suite (`fixtures/generate.sh`, provenance in
 | `assert_debits_equal_credits` | per (transaction, currency): Σ debits = Σ credits | passes, 563 transactions |
 | `assert_debits_equal_credits_per_layer` | the same, per (transaction, currency, **layer**) | passes; cala does not document this stricter invariant, but its template code enforces it |
 | `assert_no_sequence_gaps` | per entity id, `sequence` is 1..n with no gaps, on all six event streams | passes; a completeness control |
+| `assert_balance_history_complete` | per (journal, account, currency), the landed balance history versions are exactly 1..n with n = cala's `latest_version`: no gap, no duplicate, no key on one side only | passes on 1,797 keys, 3,340 versions; the completeness control for the by-version load |
 | `assert_balances_reconcile` | balances rebuilt from entries = cala's `cala_current_balances`, full grain, exact decimals, zero tolerance | passes on 2,643 (journal, account, currency, layer) rows |
 | `assert_account_set_balances_reconcile` | cala's account-set balances = our rollup through the recursive membership closure | passes on 78 set balance rows |
 | `assert_erased_entities_hold_no_personal_data` | every entity in the erasure log holds no value in its personal fields, in staging, marts, raw state tables and outbox payloads | passes; empty on the seeds, exercised in CI after an erasure |
@@ -70,12 +71,12 @@ dbt/
                        + stg_quality_*: what the hooks recorded
   models/marts/        dims, facts, trial balance, tx templates, the erasure log, the quality KPIs;
                        every column described in marts.yml
-  tests/               the eight controls above
+  tests/               the nine controls above
 mcp/
   cala_mcp/            the MCP server: manifest reader, read-only DuckDB, tools
   tests/               pytest over the built warehouse, incl. reconcile() == []
 extract/
-  cala_extract/        the extractor: outbox-driven dlt source, Postgres fixture loader, CLI;
+  cala_extract/        the extractor: outbox-driven dlt source (balance history by version), Postgres fixture loader, CLI;
                        erasure.py + erase.py: forget propagation and the cala-erase CLI
   tests/               pytest against a Postgres holding cala's DDL and the seeds
 scripts/benchmark_incremental.py
@@ -87,7 +88,7 @@ scripts/benchmark_incremental.py
 
 ```mermaid
 flowchart LR
-  PG[(cala Postgres)] -->|cala-extract: outbox-driven| raw
+  PG[(cala Postgres)] -->|cala-extract: outbox-driven, history by version| raw
   subgraph raw [raw: cala tables]
     JE[cala_journal_events]
     AE[cala_account_events]
@@ -97,7 +98,10 @@ flowchart LR
     TT[cala_tx_template_events]
     EE[cala_entry_events]
     CB[cala_current_balances]
+    BH[cala_balance_history]
   end
+  BH -.-> history_complete{{assert_balance_history_complete}}
+  CB -.-> history_complete
   JE --> stg_cala_journals
   AE --> stg_cala_accounts
   SE --> stg_cala_account_sets
@@ -290,6 +294,16 @@ Things the tests surfaced that were not in the design brief:
   the abandonment proof used it and passed while a transaction was still
   open. The marker is a real xid taken by an auto-commit statement after
   the snapshot, as obix does it.
+- **A version watermark alone cannot see a restore.** If cala's database is
+  restored to an earlier point and posts again, a balance soon has a
+  `latest_version` above the one the warehouse landed, and "fetch the
+  versions above it" would append the new timeline to the old one without
+  a sound. So the extractor also checks the seam: the row the warehouse
+  holds at its watermark must still be the source's row at that version
+  (same `latest_entry_id`). On the seeds every one of the 3,340 history
+  versions was written by an entry the outbox announced, and every key holds
+  exactly 1..`latest_version`, which is what makes both the seam and the
+  completeness control sound.
 
 ## Incremental vs full refresh
 
@@ -317,8 +331,9 @@ current-state tables must still be replaced.
 `raw` schema the staging models read, so the package runs on real data with
 nothing changed downstream. It is a small [dlt](https://dlthub.com) source
 (`extract/cala_extract/`), the extraction tool lana's platform already uses,
-with two write dispositions that follow the source contract: `merge` for the
-append-only streams, `replace` for the mutable state tables.
+with three load paths that follow the shape of each table: the append-only
+streams are merged from the outbox cursor, the append-only balance history
+is merged by version, and the mutable state tables are replaced.
 
 ### Why the outbox is the cursor
 
@@ -351,16 +366,62 @@ set's payload announces it), and `tx_template_events` is replaced rather
 than keyed because the outbox has no `TxTemplateUpdated` variant and the
 fixtures contain a template with two `initialized` events for one outbox row.
 
+### The balance history, by version
+
+`cala_balance_history` (one row per version of every (journal, account,
+currency) balance, 3,340 rows against 1,797 current balances on the seeds)
+is append-only too, but neither cursor above works for it: the outbox
+announces no balance write (its payload types are entries, accounts,
+transactions, sets, memberships, journals and templates), and `recorded_at`
+is `NOW()`, transaction start time. What does work is the table that
+records each key's latest version. cala writes a history version and
+`cala_current_balances.latest_version` in one statement (`INSERT ...
+RETURNING` feeding the upsert), and serialises the writers of one balance
+with an advisory lock held to commit, so a snapshot that shows version n of
+a key shows 1..n. Hence a third load path, *versioned*
+(`tables.Versioned`), next to the streams and the state tables:
+
+- **The watermark is per key and follows the warehouse:** the highest
+  version of each (journal, account, currency) already landed, read from
+  the destination before the snapshot with one portable aggregate through
+  dlt's sql client. A wiped file or `--full-refresh` starts over with one
+  scan, as for the outbox.
+- **The driver decides what to read.** In the snapshot,
+  `cala_current_balances` is compared with the landed watermarks, passed as
+  parallel arrays (`unnest(uuid[], uuid[], varchar[], int8[], text[])`; the
+  snapshot is read-only, so no temp table). A key whose `latest_version` is
+  the landed one needs nothing, and history is not read for it: a quiet run
+  queries no history at all. The other keys' versions are fetched by key:
+  all of a key never landed, the versions above the landed one for a key
+  that moved on. Merged on `(journal_id, account_id, currency, version)`.
+- **The seam is checked, and a diverged source is never merged over.** The
+  landed version of a key that moved on is fetched once more and must still
+  be the same row upstream (same `latest_entry_id`; for a key that did not
+  move, `latest_values.entry_id` on the driver says the same). A key the
+  warehouse holds a later version of (`ahead`), a key the source no longer
+  has (`missing`) or a seam that does not match (`rewritten`) means the
+  source was restored or rewritten under the warehouse: nothing is loaded
+  for that key, the run reports it (`diverged`, `diverged_keys` in the
+  summary and `--json`, a `DIVERGED` line in the text), and `--verify`
+  fails even where the counts happen to agree. Healthy keys still load.
+  `--full-refresh` realigns the warehouse with the source once someone has
+  decided that is right; the extractor never deletes landed history itself.
+
+`assert_balance_history_complete` is the dbt side of the same contract: per
+key, the landed versions are exactly 1..`latest_version`. An `ahead` or
+`missing` key fails it too, because the current balances are replaced from
+the source while the history keeps what was landed.
+
 ### What one run does
 
 1. Open one `REPEATABLE READ, READ ONLY` transaction and take an xid marker
    the way obix's `abandonment_marker` does. Everything below is read from
-   that snapshot, so the streams and the replaced state tables describe the
-   same instant and the reconciliation controls hold after every run, not
-   only when cala is idle.
+   that snapshot, so the streams, the balance history and the replaced
+   state tables describe the same instant and the reconciliation controls
+   hold after every run, not only when cala is idle.
 2. Stream `outbox where sequence > watermark`, page by page; per page, fetch
    the announced entities' events. Land the outbox rows themselves too.
-3. Replace the 11 state tables.
+3. Replace the 10 state tables; load the balance history by version.
 4. Advance the watermark only across a contiguous run of sequences. For a
    hole below the highest sequence seen, apply obix's proof in a fresh
    transaction: if `pg_snapshot_xmin(pg_current_snapshot()) > marker`, every
@@ -376,25 +437,37 @@ fixtures contain a template with two `initialized` events for one outbox row.
 `extract/tests/` runs all of this against a Postgres that holds cala's real
 DDL (`fixtures/schema.sql`, dumped from cala's migrations) and the seeds:
 the first load equals the seeds row for row with the seed column types; a
-second run loads zero stream rows; a half-then-half load lands exactly the
-withheld rows (2,607 outbox rows, 2,166 entry events); an uncommitted
-transaction holding sequence N+1 stalls the watermark at N while N+2 still
-lands, and the commit is picked up next run; burnt sequences are proven
-abandoned and skipped; a placeholder row loads and announces nothing; a
-wiped DuckDB file starts over from 0 (the watermark follows the warehouse,
-not dlt's local state); seed tables in the way are refused unless
-`--full-refresh` drops them.
+second run loads zero stream rows and zero balance history rows; a
+half-then-half load lands exactly the withheld rows (2,607 outbox rows,
+2,166 entry events, and the 2,172 balance versions those entries wrote:
+the fixture loader holds back every history version written by an entry
+announced after the cutoff and rolls `cala_current_balances` back to match,
+so 1,225 keys appear between the runs and 14 move on); a key that appears
+between runs lands whole, a key that moves on lands only its new versions
+and its landed rows keep their load id; a quiet run never queries the
+history table; a source rewritten at the landed version, restored below
+it, missing a key, or rewritten and then written past is reported per key,
+fails `--verify` and loads nothing for those keys while a healthy key still
+loads, and `--full-refresh` realigns; a warehouse whose history the
+previous extractor replaced continues by version, loading nothing it
+holds; an uncommitted transaction holding sequence N+1 stalls the
+watermark at N while N+2 still lands, and the commit is picked up next
+run; burnt sequences are proven abandoned and skipped; a placeholder row
+loads and announces nothing; a wiped DuckDB file starts over from 0 (the
+watermarks follow the warehouse, not dlt's local state); seed tables in
+the way are refused unless `--full-refresh` drops them.
 
-| run | wall (s) | outbox rows | entry events | balance history (replaced) |
+| run | wall (s) | outbox rows | entry events | balance history (by version) |
 |---|---:|---:|---:|---:|
-| first load, outbox 1..2600 | 3.0 | 2600 | 1120 | 3340 |
-| incremental, 2601..5207 | 3.2 | 2607 | 2166 | 3340 |
-| incremental, nothing new | 2.5 | 0 | 0 | 3340 |
+| first load, outbox 1..2600 | 2.4 | 2600 | 1120 | 1168 |
+| incremental, 2601..5207 | 2.8 | 2607 | 2166 | 2172 |
+| incremental, nothing new | 1.7 | 0 | 0 | 0 |
 
-The streams cost what is new; the state tables cost what they are. The
-biggest of those, `cala_balance_history`, is append-only with a
-server-assigned `recorded_at` and could be loaded by version against the
-replaced `cala_current_balances`; that is the next step, not this one.
+(Median of three runs on a laptop-class container against a local
+Postgres 18; the balance history column is the rows each run actually
+loaded, which is also what `rows_loaded` reports.) The streams and the
+balance history cost what is new; the 10 state tables cost what they are,
+and the biggest of those is now `cala_entries` (3,286 rows).
 
 ### Using it
 
@@ -405,7 +478,9 @@ make build-extracted         # dbt build --exclude resource_type:seed
 make mcp-test                # the MCP suite over the extracted warehouse
 ```
 
-`cala-extract --full-refresh` drops the landed tables and the watermark.
+`cala-extract --full-refresh` drops the landed tables and the watermarks;
+it is also how a warehouse whose balance history `DIVERGED` from a
+restored source is realigned, after the restore has been understood.
 `--destination bigquery` lands in a BigQuery dataset with the same names
 (env vars as in `profiles.yml`; `uv sync --group bigquery`; untested against
 a live project, like the dbt target). `make fixture-pg` starts a Docker
@@ -448,7 +523,7 @@ warehouse-side counterpart of es-entity's `verify_forgotten`.
 | `reapply` | Not a request: the extractor re-applying every erasure on record to the rows a run just landed. |
 
 **An erasure is a standing fact, not an UPDATE.** cala still holds the data,
-every run replaces the 11 state tables from it, and a re-announced entity has
+every run replaces the 10 state tables from it, and a re-announced entity has
 its events re-merged. So after each load the extractor re-applies the log to
 exactly the rows that run landed (by `_dlt_load_id`), and when that redacts
 something again it says so: a `reapply` row in the log is the audit trail of
@@ -484,7 +559,7 @@ re-merges the account's events and they are redacted again, new event
 included; a full refresh keeps the log; a `forgot` event on the stream is
 honoured on the run that lands it and never filed twice. CI erases an account
 with its entries on the extracted warehouse, rebuilds, extracts again and
-rebuilds, with the eight controls green throughout.
+rebuilds, with the nine controls green throughout.
 
 ### Templates are not personal data
 
@@ -701,7 +776,7 @@ Three marts, tagged `quality`, turn the rows into KPIs tracked over time:
 
 | mart | grain | KPI |
 |---|---|---|
-| `fct_test_results` | (invocation, test) | pass rate history per test; `is_control` separates the eight controls from the schema tests |
+| `fct_test_results` | (invocation, test) | pass rate history per test; `is_control` separates the nine controls from the schema tests |
 | `fct_row_count_drift` | (invocation, model) | row count against the previous build of the same model; `is_outlier` past `var('row_count_drift_threshold_pct')` (20 by default) |
 | `rpt_quality_kpis` | invocation | one row per run: `pass_rate`, `all_controls_passed`, `outbox_freshness_lag_s`, `entries_freshness_lag_s`, `max_abs_drift_pct`, `outlier_models` |
 

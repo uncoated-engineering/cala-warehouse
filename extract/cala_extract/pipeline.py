@@ -1,12 +1,15 @@
 """Build the dlt pipeline for a destination and run one extraction.
 
-`extract()` is the whole API: open a snapshot, run the source, close the
-snapshot, and return a `RunSummary` the CLI prints and the tests assert on.
+`extract()` is the whole API: read the watermarks from the warehouse (the
+outbox's through dlt's synced state, the balance history's per key with
+`landed_versions`), open a snapshot, run the source, close the snapshot,
+and return a `RunSummary` the CLI prints and the tests assert on.
 """
 
 from __future__ import annotations
 
 import os
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -23,10 +26,13 @@ from cala_extract.erasure import (
     write_log,
 )
 from cala_extract.paths import DEFAULT_DATASET, DEFAULT_DUCKDB, DEFAULT_PIPELINES_DIR
-from cala_extract.source import OUTBOX, RunState, Snapshot, cala_source
-from cala_extract.tables import ALL_TABLES, STATE, STREAMS
+from cala_extract.source import OUTBOX, Landed, RunState, Snapshot, cala_source
+from cala_extract.tables import ALL_TABLES, STATE, STREAMS, VERSIONED, Versioned
 
 DESTINATIONS = ("duckdb", "bigquery")
+
+# How many diverged keys per table the summary names; the count is exact.
+DIVERGED_SAMPLE = 20
 
 
 @dataclass
@@ -38,10 +44,17 @@ class RunSummary:
     highest_seen: int
     stalled_at: int | None
     abandoned: list[int]
-    # rows written per table this run (streams: new rows; state: the whole table)
+    # rows written per table this run (streams: new rows; versioned: new
+    # versions; state: the whole table)
     rows_loaded: dict[str, int]
     # table -> (source rows in the snapshot, destination rows after the run)
     verified: dict[str, tuple[int, int]] = field(default_factory=dict)
+    # versioned table -> reason -> keys whose landed rows the source no
+    # longer agrees with (it was restored or rewritten; reasons in
+    # source.DIVERGED_REASONS). Nothing was loaded for them and --verify
+    # fails. `diverged_keys` names up to DIVERGED_SAMPLE of them per table.
+    diverged: dict[str, dict[str, int]] = field(default_factory=dict)
+    diverged_keys: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     # entities newly erased because this run landed a forget event for them
     forget_events: int = 0
     # table -> rows this run landed that a standing erasure had to redact again
@@ -51,7 +64,9 @@ class RunSummary:
 
     @property
     def verification_failures(self) -> dict[str, tuple[int, int]]:
-        return {t: c for t, c in self.verified.items() if c[0] != c[1]}
+        """Tables whose counts differ from the snapshot, and versioned tables
+        that diverged from the source even where the counts happen to agree."""
+        return {t: c for t, c in self.verified.items() if c[0] != c[1] or self.diverged.get(t)}
 
     def as_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -124,6 +139,35 @@ def stored_watermark(pipeline: dlt.Pipeline) -> int:
     return int(resources.get(OUTBOX, {}).get("watermark", 0))
 
 
+def landed_versions(pipeline: dlt.Pipeline, v: Versioned) -> Landed | None:
+    """The versioned watermark: per key, the highest version of `v.table` the
+    destination holds and that row's `row_id`. Read from the warehouse, not
+    from dlt's state, so a wiped or dropped table starts over like the outbox
+    watermark does. None when the table is absent or empty (the run scans).
+
+    One aggregate and a join back, through dlt's sql client with its own
+    identifier quoting: plain SQL that DuckDB and BigQuery both run."""
+    with pipeline.destination_client() as client:
+        if not client.is_storage_initialized():
+            return None
+        exists, _ = client.get_storage_table(v.table)
+    if not exists:
+        return None
+    with pipeline.sql_client() as client:
+        table = client.make_qualified_table_name(v.table)
+        q = client.escape_column_name
+        key = ", ".join(q(c) for c in v.key)
+        on_key = " and ".join(f"m.{q(c)} = h.{q(c)}" for c in v.key)
+        rows = client.execute_sql(
+            f"select {', '.join(f'h.{q(c)}' for c in v.key)}, h.{q(v.version)}, h.{q(v.row_id)} "
+            f"from {table} as h "
+            f"inner join (select {key}, max({q(v.version)}) as top_version from {table} group by {key}) as m "
+            f"on {on_key} and h.{q(v.version)} = m.top_version"
+        )
+    n = len(v.key)
+    return {tuple(r[:n]): (int(r[n]), r[n + 1]) for r in rows or []} or None
+
+
 def extract(
     source_url: str,
     *,
@@ -148,12 +192,19 @@ def extract(
             )
         drop_tables(pipeline, foreign)
     watermark = 0 if full_refresh else stored_watermark(pipeline)
+    landed = {v.table: None if full_refresh else landed_versions(pipeline, v) for v in VERSIONED}
 
     run = RunState()
     snapshot = Snapshot.open(source_url)
     try:
         source = cala_source(
-            snapshot, run, source_url=source_url, watermark=watermark, page_size=page_size, verify=verify
+            snapshot,
+            run,
+            source_url=source_url,
+            watermark=watermark,
+            landed=landed,
+            page_size=page_size,
+            verify=verify,
         )
         info = pipeline.run(source, refresh="drop_resources" if full_refresh else None)
     finally:
@@ -200,6 +251,12 @@ def extract(
         abandoned=run.abandoned,
         rows_loaded=rows_loaded,
         verified=verified,
+        diverged={t: dict(Counter(k["reason"] for k in keys)) for t, keys in run.diverged.items() if keys},
+        diverged_keys={
+            t: sorted(keys, key=lambda k: [str(x) for x in k.values()])[:DIVERGED_SAMPLE]
+            for t, keys in run.diverged.items()
+            if keys
+        },
         forget_events=len({r.erasure_id for r in forgotten}),
         erasures_reapplied=erasures_reapplied,
         erasures_known=erasures_known,
@@ -222,14 +279,24 @@ def format_summary(s: RunSummary) -> str:
     width = max(len(t) for t in ALL_TABLES)
     lines.append("")
     lines.append(f"{'table':<{width}}  disposition  rows loaded" + ("  source  dest" if s.verified else ""))
-    stream_tables = {OUTBOX, *(st.table for st in STREAMS)}
+    merged = {OUTBOX, *(st.table for st in STREAMS), *(v.table for v in VERSIONED)}
     for table in ALL_TABLES:
-        disp = "merge" if table in stream_tables else "replace"
+        disp = "merge" if table in merged else "replace"
         line = f"{table:<{width}}  {disp:<11}  {s.rows_loaded.get(table, 0):>11}"
         if table in s.verified:
             src, dst = s.verified[table]
             line += f"  {src:>6}  {dst:>4}" + ("" if src == dst else "  MISMATCH")
         lines.append(line)
+    for table, reasons in sorted(s.diverged.items()):
+        lines.append("")
+        lines.append(
+            f"DIVERGED: {table}: the source no longer agrees with what the warehouse holds for "
+            f"{sum(reasons.values())} key(s) ({', '.join(f'{r} {n}' for r, n in sorted(reasons.items()))}): "
+            "restored or rewritten under the warehouse? Nothing was loaded for them. "
+            "Investigate, then --full-refresh to realign."
+        )
+        for k in s.diverged_keys.get(table, []):
+            lines.append("  " + ", ".join(f"{c}={val}" for c, val in k.items()))
     if s.verified:
         lines.append("")
         lines.append(
@@ -251,4 +318,7 @@ def format_summary(s: RunSummary) -> str:
     return "\n".join(lines)
 
 
-__all__ = ["ForeignTables", "RunSummary", "build_pipeline", "extract", "format_summary", "stored_watermark", "STATE"]
+__all__ = [
+    "ForeignTables", "RunSummary", "build_pipeline", "extract", "format_summary", "landed_versions",
+    "stored_watermark", "STATE",
+]

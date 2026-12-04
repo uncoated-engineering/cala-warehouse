@@ -113,8 +113,10 @@ jobs:
         run: uv sync --frozen
 
       # Round trip, incremental load, in-flight and abandoned outbox
-      # sequences, wiped warehouse, erasure re-applied across runs and forget
-      # events consumed. Each test rebuilds the source database.
+      # sequences, balance history by version (new keys, moved-on keys, a
+      # source restored under the warehouse), wiped warehouse, erasure
+      # re-applied across runs and forget events consumed. Each test
+      # rebuilds the source database.
       - name: pytest (extractor against Postgres)
         run: make extract-test
 
@@ -126,10 +128,12 @@ jobs:
       - name: Extract (first load, verified against the snapshot)
         run: make extract
 
-      - name: Extract again (streams load nothing, state tables replaced)
+      # The balance history is loaded by version against the replaced
+      # current balances: with nothing new upstream it lands nothing either.
+      - name: Extract again (streams and balance history load nothing, state tables replaced)
         run: |
           uv run cala-extract --verify --json > extract.json
-          python3 -c "import json; s=json.load(open('extract.json')); assert s['rows_loaded']['cala_entry_events'] == 0 and s['watermark_before'] == s['watermark_after'], s"
+          python3 -c "import json; s=json.load(open('extract.json')); assert s['rows_loaded']['cala_entry_events'] == 0 and s['watermark_before'] == s['watermark_after'], s; assert s['rows_loaded']['cala_balance_history'] == 0 and s['diverged'] == {}, s"
 
       - name: dbt build on the extracted tables (no seeds)
         run: make build-extracted

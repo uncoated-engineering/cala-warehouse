@@ -59,6 +59,8 @@ balances cala itself persisted.
 - `make extract-test` — `uv run pytest extract/tests`; skips without `CALA_PG_URL`. DESTRUCTIVE on that
   database: every test drops and recreates its `public` schema.
 - Single test: `uv run pytest extract/tests -k in_flight`
+- Balance history by version: `uv run pytest extract/tests/test_versioned.py`; a `DIVERGED` line /
+  `diverged` in `--json` means the source was restored or rewritten under the warehouse (exit 1 with `--verify`)
 - `uv run cala-extract --json`, `--full-refresh`, `--destination bigquery`, `--page-size N`
 - `uv run python -m cala_extract.fixture_db $URL` — load schema + seeds into any Postgres
 - `uv run cala-extract --forget-event-types forgot,erased` — event types that file an erasure (default `forgot`)
@@ -117,11 +119,14 @@ mcp/cala_mcp/              MCP server over dbt/target/manifest.json + the DuckDB
 mcp/tests/                 pytest over the built warehouse (no fixtures of its own)
 
 extract/cala_extract/      dlt source over cala's Postgres
-  tables.py                what is a stream (outbox-keyed, merge) vs state (replace);
+  tables.py                what is a stream (outbox-keyed, merge) vs versioned (by version
+                           against a driver, merge) vs state (replace);
                            column discovery + casts from information_schema
   source.py                Snapshot (REPEATABLE READ + xid marker), outbox resource with
-                           the contiguity watermark, keyed transformers, resolve_watermark
-  pipeline.py              build_pipeline (duckdb | bigquery), extract(), RunSummary, seed guard
+                           the contiguity watermark, keyed transformers, resolve_watermark,
+                           versioned_rows (driver comparison, seam check, divergence)
+  pipeline.py              build_pipeline (duckdb | bigquery), extract(), RunSummary, seed guard,
+                           landed_versions (the per-key watermark, read from the warehouse)
   cli.py                   `cala-extract`
   fixture_db.py            load schema.sql + seeds into a Postgres (tests, CI, make fixture-pg)
 extract/tests/             pytest against that Postgres; needs CALA_PG_URL
@@ -133,6 +138,7 @@ extract/tests/             pytest against that Postgres; needs CALA_PG_URL
 | `assert_debits_equal_credits` | per (transaction, currency), Σ debit units = Σ credit units |
 | `assert_debits_equal_credits_per_layer` | same per (transaction, currency, layer); undocumented in cala, enforced by its `prep_entries` |
 | `assert_no_sequence_gaps` | per entity id, sequence = 1..n on every staged stream (completeness) |
+| `assert_balance_history_complete` | per (journal, account, currency), landed `cala_balance_history` versions = 1..`cala_current_balances.latest_version`: no gap, no duplicate, no key on one side only (completeness of the by-version load) |
 | `assert_balances_reconcile` | `fct_account_balances` = `stg_cala_balances` on the full grain, exact decimals |
 | `assert_account_set_balances_reconcile` | cala's set balances = rollup through `dim_account_set_members`, scoped to the set's journal |
 | `assert_erased_entities_hold_no_personal_data` | for every entity in `stg_cala_erasures`, no personal field holds a value in staging, the marts that carry it, the raw state tables or the outbox payloads |
@@ -161,10 +167,13 @@ extract/tests/             pytest against that Postgres; needs CALA_PG_URL
   `dim_account_set_members_history` intervals are `[valid_from_sequence,
   valid_to_sequence)`; its `valid_from` / `valid_to` are the operation clock of
   the two changes and can be inverted (valid at no instant on that axis).
+- `cala_balance_history` is never announced on the outbox and its `recorded_at`
+  is `NOW()`: neither can drive it. `cala_current_balances.latest_version` can.
 - `cala_balance_history` versions are in lock order but dated at transaction
-  start: concurrent postings to one balance make a version dated before a lower
-  one. An as-of cutoff inside that window mismatches on recorded_at; that is the
-  axis, not a bug (README "Finding: as-of reconciliation and backdated entries").
+  start (`NOW()`): concurrent postings to one balance make a version dated
+  before a lower one. An as-of cutoff inside that window mismatches on
+  recorded_at; that is the axis, not a bug (README "Finding: as-of
+  reconciliation and backdated entries").
 - A tx template's version is its event `sequence` (what cala's posting path
   checks), not `values.version` (hardcoded 1). A transaction records only
   `tx_template_id`; `fct_transactions.tx_template_version` attributes the
@@ -188,6 +197,18 @@ extract/tests/             pytest against that Postgres; needs CALA_PG_URL
   are `replace`. A new `*_events` table becomes a `Stream` in `tables.py` only
   with the outbox payload types that announce it; if the outbox does not
   announce every write to it (templates), it is state.
+- Versioned tables (`cala_balance_history`) are `merge` on (key, version),
+  loaded by version: the per-key watermark is the highest version landed,
+  read from the destination by `landed_versions` (portable SQL through dlt's
+  sql client, never dlt state), and the snapshot compares it with the
+  driver's latest version (`cala_current_balances`) passed as unnest arrays
+  (no temp tables: the snapshot is READ ONLY). A table qualifies as a
+  `Versioned` only if upstream it is insert-only, each version commits with
+  the driver row that records it, a key's versions commit in order, and a
+  row id on the history matches one on the driver for the seam check.
+  Never load over a diverged key (ahead, missing, rewritten seam): report
+  it in `RunSummary.diverged` and fail `--verify`; only `--full-refresh`
+  realigns.
 - Column lists come from information_schema with one cast per type family so
   the landed shape equals the seeds: UUID / JSON / enum as text, timestamptz
   as naive UTC `timestamp`. Every column gets a dlt type hint so all-NULL
@@ -195,8 +216,11 @@ extract/tests/             pytest against that Postgres; needs CALA_PG_URL
 - The extractor never writes to the source: the snapshot is READ ONLY and
   the proof connection only reads.
 - Tests assert on `RunSummary` (watermarks, `rows_loaded`, `stalled_at`,
-  `abandoned`, `verification_failures`) and on row-for-row equality with the
-  seeds via `warehouse_checks.assert_raw_equals_seeds`.
+  `abandoned`, `diverged`, `verification_failures`) and on row-for-row
+  equality with the seeds via `warehouse_checks.assert_raw_equals_seeds`.
+  `load_fixtures(withhold_outbox_after=N)` + `Loaded.release()` replay "cala
+  kept running", balances included (history versions of late entries held
+  back, current balances rolled back to match, upserted on release).
 
 ### Erasure rules (extract/cala_extract/erasure.py)
 - An erasure is targeted deletion of the personal fields in `KINDS` (name,
