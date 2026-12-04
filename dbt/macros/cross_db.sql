@@ -70,6 +70,59 @@
 {%- endmacro %}
 
 
+{#- One row per element of a JSON array held in a string column: a complete
+    SELECT, to be the body of a CTE. `keep` lists the relation's columns to
+    carry along; each row adds `element` (the element as a JSON string, ready
+    for json_string / json_object) and `position` (1-based, in array order).
+    `path` is relative to the column's root; empty means the column is the
+    array. DuckDB unnests WITH ORDINALITY (already 1-based); BigQuery's
+    WITH OFFSET is 0-based, so the position is shifted there. -#}
+{% macro unnest_json_array(relation, column, path, keep) -%}
+  {{ return(adapter.dispatch('unnest_json_array', 'cala_warehouse')(relation, column, path, keep)) }}
+{%- endmacro %}
+
+{% macro default__unnest_json_array(relation, column, path, keep) -%}
+    select
+        {%- for name in keep %}
+        r.{{ name }},
+        {%- endfor %}
+        cast(u.element as {{ dbt.type_string() }})               as element,
+        cast(u.position as {{ dbt.type_int() }})                 as position
+    from {{ relation }} as r
+    cross join unnest(
+        cast(json_extract(r.{{ column }}, '${{ "." ~ path if path else "" }}') as json[])
+    ) with ordinality as u(element, position)
+{%- endmacro %}
+
+{% macro bigquery__unnest_json_array(relation, column, path, keep) -%}
+    select
+        {%- for name in keep %}
+        r.{{ name }},
+        {%- endfor %}
+        element,
+        cast(element_offset + 1 as {{ dbt.type_int() }})         as position
+    from {{ relation }} as r
+    cross join unnest(
+        json_query_array(r.{{ column }}, '${{ "." ~ path if path else "" }}')
+    ) as element with offset as element_offset
+{%- endmacro %}
+
+
+{#- A string as decimal(38,18) / bignumeric, or null when it is not a number:
+    try_cast on DuckDB, safe_cast on BigQuery. dbt's own safe_cast is a
+    plain cast on DuckDB, and DuckDB does not short-circuit a CASE guard
+    before a cast, so a non-number would fail the whole model. -#}
+{% macro try_decimal(expression) -%}
+  {{ return(adapter.dispatch('try_decimal', 'cala_warehouse')(expression)) }}
+{%- endmacro %}
+{% macro default__try_decimal(expression) -%}
+  try_cast({{ expression }} as {{ decimal_type() }})
+{%- endmacro %}
+{% macro bigquery__try_decimal(expression) -%}
+  safe_cast({{ expression }} as {{ decimal_type() }})
+{%- endmacro %}
+
+
 {#- Does a native string array contain a value? -#}
 {% macro array_has(array_expr, value) -%}
   {{ return(adapter.dispatch('array_has', 'cala_warehouse')(array_expr, value)) }}

@@ -15,6 +15,11 @@
 --   * the raw outbox payloads, which carry a copy of the entity's values
 --
 -- The field list mirrors the policy in erasure.py; keep the two together.
+-- Tx templates (stg_cala_tx_templates, dim_tx_templates,
+-- dim_tx_template_entries) are not holders: a template is the posting rule
+-- shared by every transaction posted with it, its fields are CEL source,
+-- and no erasable entity's value is copied into it (README, "Templates are
+-- not personal data").
 -- Account and account set share an id, so an erasure of either kind is
 -- checked against both. An empty string is a value. A failure names the
 -- relation, the entity and the field that still holds something; the fix

@@ -83,6 +83,13 @@ def build_server() -> MCPServer:
             manifest_path=DEFAULT_MANIFEST, duckdb_path=DEFAULT_DUCKDB,
         )
 
+    @server.tool(description=tools.explain_transaction.__doc__)
+    @anticipated
+    def explain_transaction(transaction_id: str) -> dict[str, Any]:
+        return tools.explain_transaction(
+            transaction_id, manifest_path=DEFAULT_MANIFEST, duckdb_path=DEFAULT_DUCKDB
+        )
+
     @server.tool(description=tools.reconcile.__doc__)
     @anticipated
     def reconcile(as_of: str | None = None, limit: int = 500) -> dict[str, Any]:
