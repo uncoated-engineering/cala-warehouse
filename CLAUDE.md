@@ -199,6 +199,12 @@ extract/tests/             pytest against that Postgres; needs CALA_PG_URL
   same run; do not try to close that loop.
 - Quality-tagged models are not row-counted (they grow by construction and
   would flag their own drift). Tag any new quality model `quality`.
+- Nothing a hook records may carry a data value: no failure rows
+  (`store_failures`), no error text (an errored test's message quotes the
+  value that broke it), no sampled values. The quality tables are
+  append-only, outside every erasure and not among the erasure control's
+  `holders`; `message` is kept only for `fail` / `warn`, where it is dbt's
+  own "Got N results" template.
 - `is_outlier` and `all_controls_passed` are KPIs, not tests. A dbt test on
   the quality marts checks shape (grain, ranges), never "the last build was
   green"; that would make one red build fail the next one too.

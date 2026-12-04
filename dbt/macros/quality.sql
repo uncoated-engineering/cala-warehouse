@@ -124,16 +124,24 @@
     {% for result in results if result.node.resource_type == 'test' %}
       {% set node = result.node %}
       {% set is_generic = node.test_metadata is defined and node.test_metadata %}
+      {#- For a test that ran, dbt's message is its own template ("Got 3
+          results, configured to fail if != 0"). For one that errored it is
+          the database's error text, which quotes the value that broke it
+          (DuckDB: "Could not convert string '<an account name>' to INT32").
+          These tables are append-only and outside every erasure, so only
+          the template is kept; the error itself stays in dbt's own logs. -#}
+      {% set status = result.status | string %}
+      {% set message = result.message if status in ['fail', 'warn'] else none %}
       {% do test_rows.append(
         "(" ~ quality_str(invocation_id) ~ ", " ~ quality_ts(started) ~ ", "
         ~ quality_str(node.unique_id) ~ ", " ~ quality_str(node.name) ~ ", "
         ~ quality_str('generic' if is_generic else 'singular') ~ ", "
         ~ quality_str(node.test_metadata.name if is_generic else none) ~ ", "
         ~ quality_str(quality_tested_model(node)) ~ ", "
-        ~ quality_str(result.status | string) ~ ", "
+        ~ quality_str(status) ~ ", "
         ~ quality_num(result.failures, dbt.type_bigint()) ~ ", "
         ~ quality_num(result.execution_time, dbt.type_float()) ~ ", "
-        ~ quality_str(result.message) ~ ", " ~ quality_ts(now) ~ ")"
+        ~ quality_str(message) ~ ", " ~ quality_ts(now) ~ ")"
       ) %}
     {% endfor %}
     {% if test_rows %}

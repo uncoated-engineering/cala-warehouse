@@ -489,7 +489,10 @@ The hooks record after the run, so a run's own numbers reach the marts on
 the next materialisation: `make quality` (`dbt run --select tag:quality`)
 refreshes just those three marts without re-running the tests. The marts
 report; they never gate. A failed control still fails the build on its own,
-and now also leaves a `fail` row with the test's message behind it.
+and now also leaves a `fail` row with dbt's "Got N results" message behind
+it. The hooks never record a data value: no failing rows, and no error text,
+because a database error quotes the value that broke it (an account name in
+a failed cast, say) and the quality tables are outside every erasure.
 
 `quality_kpis(last_n)` on the MCP server returns the last runs, the tests
 that failed in the latest recorded run and its drift outliers, so "what

@@ -424,7 +424,10 @@ models:
       - name: execution_time_s
         description: Seconds dbt spent on the test.
       - name: message
-        description: dbt's result message, truncated to 1000 characters.
+        description: >
+          dbt's own message for a fail or warn ("Got 3 results, configured to
+          fail if != 0"); null for pass, error and skipped. An error's text is
+          not recorded because it can quote a row value.
       - name: is_control
         description: True for the singular tests in dbt/tests/, i.e. the accounting controls.
       - name: passed

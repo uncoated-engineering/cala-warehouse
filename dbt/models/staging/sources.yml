@@ -133,7 +133,11 @@ sources:
           - name: execution_time_s
             description: dbt's execution time for the test, seconds.
           - name: message
-            description: dbt's result message, truncated to 1000 characters.
+            description: >
+              dbt's own message for a fail or warn ("Got 3 results, configured
+              to fail if != 0"), truncated to 1000 characters; null otherwise.
+              An error's text is never recorded: it can quote a row value, and
+              no erasure reaches these tables.
           - name: recorded_at
             description: When the hook wrote the row, naive UTC.
       - name: model_row_counts
