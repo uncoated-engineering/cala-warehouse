@@ -78,12 +78,19 @@ sources:
           cala's own balance projection, one row per (journal, account,
           currency) with the three layers nested in `latest_values`. This is
           what `assert_balances_reconcile` compares our recomputation against.
+          Its `latest_version` is also the driver of the balance history load.
+
+      # --- append-only, numbered versions per (journal, account, currency):
+      #     loaded by version against cala_current_balances.latest_version
       - name: cala_balance_history
         description: >
           Every version of every (journal, account, currency) balance cala has
           written, with the three layers nested in `values` exactly as in
           cala_current_balances.latest_values. Not modelled; the MCP server
-          reads it directly to reconcile as of a past instant.
+          reads it directly to reconcile as of a past instant. The extractor
+          lands it by version (only the versions above the highest one
+          already landed per key), and `assert_balance_history_complete`
+          proves every key holds exactly 1..latest_version.
         columns:
           - name: journal_id
             description: Journal.
