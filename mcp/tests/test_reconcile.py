@@ -52,7 +52,9 @@ def test_reconcile_as_of_end_is_green(paths, conn):
     assert r["mismatches"] == [] and r["is_reconciled"] is True
     now = reconcile(**paths)
     assert [c["rows_by_status"] for c in r["controls"]] == [c["rows_by_status"] for c in now["controls"]]
-    assert any("closure" in c for c in r["caveats"])
+    assert r["sources"]["membership"].startswith("dim_account_set_members_history")
+    assert now["sources"]["membership"] == "dim_account_set_members"
+    assert any("membership is taken when each entry was posted" in c for c in r["caveats"])
 
 
 def test_reconcile_as_of_before_cala_wrote_anything_reports_backdated_entries(paths, conn):

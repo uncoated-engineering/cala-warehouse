@@ -446,6 +446,90 @@ def _reconcile_ctes(manifest: Manifest, cutoff: dt.datetime | None) -> tuple[str
     return ctes, params, sources
 
 
+def _set_rollup(manifest: Manifest, cutoff: dt.datetime | None) -> tuple[str, list[Any], str]:
+    """The warehouse side of the set control, at the (journal_id, account_id,
+    currency, layer) grain with the set in account_id, plus the name of the
+    membership it rolls up through.
+
+    Without a cutoff: warehouse_leaf summed over the current closure
+    (dim_account_set_members), de-duplicated on (set, account) and scoped to
+    the set's journal, as the dbt control does.
+
+    With a cutoff: every entry recorded by the cutoff rolls into the sets its
+    account belonged to when cala posted it, which is how cala routes a
+    posting. Posting order is the outbox sequence: fct_entries.outbox_sequence
+    falls inside a path's [valid_from_sequence, valid_to_sequence) in
+    dim_account_set_members_history. cala refuses to add or remove a member
+    that has balance history in the set's journal, so a membership change
+    never moves a balance and nothing else needs replaying. An entry counts
+    once per set however many paths lead there.
+    """
+    sets = manifest.model("dim_account_sets").require("account_set_id", "journal_id")
+    if cutoff is None:
+        members = manifest.model("dim_account_set_members").require("account_set_id", "member_id", "member_kind")
+        members.check_value("member_kind", "account")
+        rolled_up = f"""
+        select
+            b.journal_id,
+            cl.account_set_id                                   as account_id,
+            b.currency,
+            b.layer,
+            sum(b.dr_balance)                                   as dr_balance,
+            sum(b.cr_balance)                                   as cr_balance
+        from warehouse_leaf as b
+        inner join (
+            select distinct
+                m.{members.col('account_set_id')},
+                s.{sets.col('journal_id')},
+                m.{members.col('member_id')}                     as account_id
+            from {members.relation_name} as m
+            inner join {sets.relation_name} as s
+                on s.{sets.col('account_set_id')} = m.{members.col('account_set_id')}
+            where m.{members.col('member_kind')} = 'account'
+        ) as cl
+            on  cl.account_id = b.account_id
+            and cl.journal_id = b.journal_id
+        group by 1, 2, 3, 4"""
+        return rolled_up, [], members.name
+
+    history = manifest.model("dim_account_set_members_history").require(
+        "account_set_id", "member_id", "member_kind", "valid_from_sequence", "valid_to_sequence"
+    )
+    history.check_value("member_kind", "account")
+    entries = manifest.model("fct_entries").require(
+        "entry_id", "journal_id", "account_id", "currency", "layer", "debit_units", "credit_units",
+        "recorded_at", "outbox_sequence",
+    )
+    rolled_up = f"""
+        select
+            e.{entries.col('journal_id')}                       as journal_id,
+            r.account_set_id                                    as account_id,
+            e.{entries.col('currency')}                         as currency,
+            e.{entries.col('layer')}                            as layer,
+            sum(e.{entries.col('debit_units')})                 as dr_balance,
+            sum(e.{entries.col('credit_units')})                as cr_balance
+        from (
+            select distinct
+                h.{history.col('account_set_id')}               as account_set_id,
+                e.{entries.col('entry_id')}                     as entry_id
+            from {entries.relation_name} as e
+            inner join {history.relation_name} as h
+                on  h.{history.col('member_id')} = e.{entries.col('account_id')}
+                and h.{history.col('member_kind')} = 'account'
+                and h.{history.col('valid_from_sequence')} < e.{entries.col('outbox_sequence')}
+                and (h.{history.col('valid_to_sequence')} is null
+                     or e.{entries.col('outbox_sequence')} < h.{history.col('valid_to_sequence')})
+            inner join {sets.relation_name} as s
+                on  s.{sets.col('account_set_id')} = h.{history.col('account_set_id')}
+                and s.{sets.col('journal_id')} = e.{entries.col('journal_id')}
+            where e.{entries.col('recorded_at')} <= ?
+        ) as r
+        inner join {entries.relation_name} as e
+            on e.{entries.col('entry_id')} = r.entry_id
+        group by 1, 2, 3, 4"""
+    return rolled_up, [cutoff], f"{history.name} at each entry's outbox_sequence"
+
+
 _STATUS_CASE = """
         case
             when c.account_id is null then 'missing_in_cala'
@@ -518,52 +602,32 @@ def reconcile(
     list means green.
 
     With as_of, both sides are taken at that instant: entries by recorded_at
-    and cala's side from cala_balance_history. The membership closure is
-    always current.
+    and cala's side from cala_balance_history. The set control then rolls
+    each entry into the sets its account belonged to when cala posted it
+    (dim_account_set_members_history, in outbox order), which is how cala
+    itself rolls postings up.
     """
     manifest = _manifest(manifest_path)
     cutoff = parse_as_of(as_of)
     ctes, params, sources = _reconcile_ctes(manifest, cutoff)
-    members = manifest.model("dim_account_set_members").require("account_set_id", "member_id", "member_kind")
-    sets = manifest.model("dim_account_sets").require("account_set_id", "journal_id")
-    members.check_value("member_kind", "account")
+    rolled_up, rollup_params, membership = _set_rollup(manifest, cutoff)
+    sources["membership"] = membership
 
     leaf = _compared(
         cala_side="select c.* from cala_all as c join accounts as a on a.account_id = c.account_id where not a.is_account_set",
         warehouse_side="select * from warehouse_leaf",
         key_label="account_id",
     )
-    rolled_up = f"""
-        select
-            b.journal_id,
-            cl.account_set_id                                   as account_id,
-            b.currency,
-            b.layer,
-            sum(b.dr_balance)                                   as dr_balance,
-            sum(b.cr_balance)                                   as cr_balance
-        from warehouse_leaf as b
-        inner join (
-            select distinct
-                m.{members.col('account_set_id')},
-                s.{sets.col('journal_id')},
-                m.{members.col('member_id')}                     as account_id
-            from {members.relation_name} as m
-            inner join {sets.relation_name} as s
-                on s.{sets.col('account_set_id')} = m.{members.col('account_set_id')}
-            where m.{members.col('member_kind')} = 'account'
-        ) as cl
-            on  cl.account_id = b.account_id
-            and cl.journal_id = b.journal_id
-        group by 1, 2, 3, 4"""
     set_ = _compared(
         cala_side="select c.* from cala_all as c join accounts as a on a.account_id = c.account_id where a.is_account_set",
-        warehouse_side=rolled_up,
+        warehouse_side="select * from warehouse_set",
         key_label="account_set_id",
     )
+    set_ctes = f"{ctes},\n    warehouse_set as ({rolled_up})"
 
     with open_warehouse(duckdb_path) as wh:
         leaf_result = _run_control(wh, ctes, params, leaf, limit)
-        set_result = _run_control(wh, ctes, params, set_, limit)
+        set_result = _run_control(wh, set_ctes, [*params, *rollup_params], set_, limit)
 
     controls = [
         {
@@ -576,7 +640,7 @@ def reconcile(
             "name": "assert_account_set_balances_reconcile",
             "grain": ["journal_id", "account_set_id", "currency", "layer"],
             "compares": (
-                f"{sources['warehouse']} rolled up through {members.name} (scoped to the set's journal) "
+                f"{sources['warehouse']} rolled up through {membership} (scoped to the set's journal) "
                 f"vs {sources['cala']}, account sets only"
             ),
             **set_result,
@@ -594,10 +658,16 @@ def reconcile(
     ]
     if cutoff is not None:
         caveats += [
-            "as_of: the membership closure (dim_account_set_members) is as of now, not as of the cutoff.",
+            "as_of: set membership is taken when each entry was posted (its outbox sequence), not at the "
+            "cutoff, as cala rolls postings up. cala refuses to add or remove a member that has balance "
+            "history in the set's journal, so no membership change moves a balance.",
             "as_of: cala_balance_history.recorded_at is when cala wrote the balance (wall clock); "
             "fct_entries.recorded_at is the entry event's timestamp. Entries recorded with a backdated "
-            "timestamp fall before the balance that includes them.",
+            "timestamp fall before the balance that includes them, and every set they rolled into "
+            "reports them too.",
+            "as_of: concurrent postings to one balance are versioned in commit order but dated at "
+            "transaction start, so a cutoff inside such a window (under a second in the fixtures) can "
+            "take a cala version that already holds a posting dated after the cutoff: amount_mismatch.",
         ]
     return {
         "as_of": cutoff.isoformat() if cutoff else None,
