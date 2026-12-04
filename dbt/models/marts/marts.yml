@@ -80,6 +80,17 @@ models:
         description: Journal the transaction posted in.
       - name: tx_template_id
         description: Template the transaction was built from.
+        tests:
+          - relationships:
+              arguments:
+                to: ref('dim_tx_templates')
+                field: tx_template_id
+      - name: tx_template_version
+        description: >
+          The template version (dim_tx_templates.template_version) the
+          transaction was posted with. cala does not record it on the
+          transaction: it is the template's only version, or else the version
+          valid at created_at. Null when none was valid then.
       - name: external_id
         description: Caller-supplied external id, if any.
       - name: correlation_id
