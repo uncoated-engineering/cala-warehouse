@@ -13,6 +13,7 @@
     ('stg_cala_account_sets',  'account_set_id'),
     ('stg_cala_transactions',  'transaction_id'),
     ('stg_cala_entries',       'entry_id'),
+    ('stg_cala_tx_templates',  'tx_template_id'),
 ] %}
 
 with events as (
