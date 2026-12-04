@@ -28,13 +28,23 @@ freshness as (
 
 ),
 
+-- `union distinct`, not a bare `union`: BigQuery requires ALL or DISTINCT.
 invocations as (
 
-    select invocation_id, run_started_at from tests
-    union
-    select invocation_id, run_started_at from drift
-    union
-    select invocation_id, run_started_at from freshness
+    select
+        invocation_id,
+        run_started_at
+    from tests
+    union distinct
+    select
+        invocation_id,
+        run_started_at
+    from drift
+    union distinct
+    select
+        invocation_id,
+        run_started_at
+    from freshness
 
 ),
 
