@@ -64,6 +64,13 @@ models:
         description: When cala created the parent transaction.
       - name: recorded_at
         description: When cala recorded the entry event. The as-of axis for trial_balance and reconcile.
+      - name: outbox_sequence
+        description: >
+          Sequence of the outbox event that announced the entry: its place in
+          cala's posting order. Unlike recorded_at it cannot be backdated, and
+          it orders the posting against membership changes of its account; the
+          as-of set reconciliation attributes membership on it.
+        tests: [not_null]
       - name: event_context
         description: es-entity request / trace / actor context, JSON string. Null in the fixtures.
 

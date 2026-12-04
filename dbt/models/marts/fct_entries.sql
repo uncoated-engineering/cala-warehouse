@@ -2,7 +2,8 @@
 --
 -- The grain everything else sits on. debit_units / credit_units are split
 -- out so balances and trial balances are plain sums with no CASE logic
--- downstream; exactly one of them is non-zero per row.
+-- downstream; exactly one of them is non-zero per row. outbox_sequence is
+-- the entry's place in cala's posting order (recorded_at can be backdated).
 with entries as (
 
     select * from {{ ref('stg_cala_entries') }}
@@ -20,6 +21,15 @@ transactions as (
         tx_created_at
     from {{ ref('stg_cala_transactions') }}
     qualify row_number() over (partition by transaction_id order by sequence desc) = 1
+
+),
+
+announcements as (
+
+    select
+        entry_id,
+        outbox_sequence
+    from {{ ref('stg_cala_entry_announcements') }}
 
 ),
 
@@ -43,10 +53,13 @@ final as (
         t.effective_date,
         t.tx_created_at                                         as transaction_created_at,
         e.recorded_at,
+        a.outbox_sequence,
         e.event_context
     from entries as e
     left join transactions as t
         on t.transaction_id = e.transaction_id
+    left join announcements as a
+        on a.entry_id = e.entry_id
 
 )
 
