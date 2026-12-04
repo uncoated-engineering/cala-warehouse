@@ -183,22 +183,39 @@
 
     {# --- row counts ---------------------------------------------------- #}
     {# The quality marts themselves are skipped: they grow by construction
-       on every run and would flag their own drift. #}
-    {% set count_rows = [] %}
+       on every run and would flag their own drift. All counts are taken in
+       one query (a union of count(*)), so BigQuery runs one job per
+       invocation instead of one per model. #}
+    {% set counted_nodes = [] %}
     {% for result in results
        if result.node.resource_type == 'model'
        and (result.status | string) == 'success'
        and result.node.config.materialized != 'ephemeral'
        and 'quality' not in result.node.tags %}
-      {% set node = result.node %}
-      {% set counted = run_query('select count(*) as n from ' ~ node.relation_name) %}
-      {% set n = counted.rows[0][0] if counted and counted.rows else none %}
-      {% do count_rows.append(
-        "(" ~ quality_str(invocation_id) ~ ", " ~ quality_ts(started) ~ ", "
-        ~ quality_str(node.name) ~ ", " ~ quality_str(node.relation_name) ~ ", "
-        ~ quality_num(n, dbt.type_bigint()) ~ ", " ~ quality_ts(now) ~ ")"
-      ) %}
+      {% do counted_nodes.append(result.node) %}
     {% endfor %}
+    {% set count_rows = [] %}
+    {% if counted_nodes %}
+      {% set count_sql %}
+        {%- for node in counted_nodes %}
+        select {{ quality_str(node.name) }} as model_name, count(*) as n from {{ node.relation_name }}
+        {%- if not loop.last %}
+        union all
+        {%- endif %}
+        {%- endfor %}
+      {% endset %}
+      {% set counts = {} %}
+      {% for row in run_query(count_sql).rows %}
+        {% do counts.update({row[0]: row[1]}) %}
+      {% endfor %}
+      {% for node in counted_nodes %}
+        {% do count_rows.append(
+          "(" ~ quality_str(invocation_id) ~ ", " ~ quality_ts(started) ~ ", "
+          ~ quality_str(node.name) ~ ", " ~ quality_str(node.relation_name) ~ ", "
+          ~ quality_num(counts.get(node.name), dbt.type_bigint()) ~ ", " ~ quality_ts(now) ~ ")"
+        ) %}
+      {% endfor %}
+    {% endif %}
     {% if count_rows %}
       {% call statement('quality_insert_row_counts') %}
         insert into {{ quality_relation('model_row_counts') }}
