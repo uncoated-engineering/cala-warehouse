@@ -12,7 +12,7 @@ from raw double-entry lines and proves it equals what cala itself persisted.
 
 ```sh
 make install   # uv sync
-make build     # dbt seed, then dbt build: 17 seeds, 22 models, 102 tests, ~10s
+make build     # dbt seed, then dbt build: 17 seeds, 24 models, 114 tests, ~10s
 make mcp       # read-only MCP server (stdio) over the marts; see "MCP server" below
 make extract   # land the same 17 tables from a live cala Postgres; see "Extraction" below
 make erase ARGS="account <uuid> --reason DSAR-42 --with-entries"   # see "Erasure propagation"
@@ -33,6 +33,7 @@ after running cala's integration suite (`fixtures/generate.sh`, provenance in
 | `assert_balances_reconcile` | balances rebuilt from entries = cala's `cala_current_balances`, full grain, exact decimals, zero tolerance | passes on 2,643 (journal, account, currency, layer) rows |
 | `assert_account_set_balances_reconcile` | cala's account-set balances = our rollup through the recursive membership closure | passes on 78 set balance rows |
 | `assert_erased_entities_hold_no_personal_data` | every entity in the erasure log holds no value in its personal fields, in staging, marts, raw state tables and outbox payloads | passes; empty on the seeds, exercised in CI after an erasure |
+| `assert_membership_history_matches_current_closure` | the open intervals of the membership history = the current closure, path for path, one open interval per path | passes on 280 paths (282 history rows; 2 closed by the one removal) |
 
 Plus a trial balance (`rpt_trial_balance`) whose `difference` column is zero on
 all 101 (journal, currency, layer) rows, enforced by a test.
@@ -66,7 +67,7 @@ dbt/
   models/staging/      one model per event stream + the outbox + cala's balances
                        + stg_quality_*: what the hooks recorded
   models/marts/        dims, facts, trial balance, the erasure log, the quality KPIs; every column described in marts.yml
-  tests/               the six controls above
+  tests/               the seven controls above
 mcp/
   cala_mcp/            the MCP server: manifest reader, read-only DuckDB, tools
   tests/               pytest over the built warehouse, incl. reconcile() == []
@@ -97,20 +98,27 @@ flowchart LR
   AE --> stg_cala_accounts
   SE --> stg_cala_account_sets
   OB --> stg_cala_account_set_members
+  OB --> stg_cala_entry_announcements
   TE --> stg_cala_transactions
   EE -->|incremental| stg_cala_entries
   CB --> stg_cala_balances
   stg_cala_accounts --> dim_accounts
   stg_cala_account_set_members --> dim_account_set_members --> dim_account_sets
+  stg_cala_account_set_members --> dim_account_set_members_history
   stg_cala_account_sets --> dim_account_sets
   stg_cala_entries --> fct_entries
   stg_cala_transactions --> fct_entries
+  stg_cala_entry_announcements -->|outbox_sequence| fct_entries
   fct_entries --> fct_transactions
   fct_entries --> fct_account_balances --> rpt_trial_balance
   fct_account_balances -.-> reconcile{{assert_balances_reconcile}}
   stg_cala_balances -.-> reconcile
   dim_account_set_members -.-> reconcile_sets{{assert_account_set_balances_reconcile}}
   fct_account_balances -.-> reconcile_sets
+  dim_account_set_members_history -.-> history{{assert_membership_history_matches_current_closure}}
+  dim_account_set_members -.-> history
+  dim_account_set_members_history -.->|as-of set control| asof[[MCP reconcile with as_of]]
+  fct_entries -.-> asof
   EL[cala_erasure_log] --> stg_cala_erasures --> fct_erasures
   stg_cala_erasures -.->|re-select erased ids| stg_cala_entries
   stg_cala_erasures -.-> erased{{assert_erased_entities_hold_no_personal_data}}
@@ -152,12 +160,17 @@ suite sets no context, so the column is null in the fixtures.)
 
 Account-set membership is not an entity event in cala; adds and removes exist
 only on the outbox (`AccountSetMemberCreated` / `Removed`), so
-`stg_cala_account_set_members` reads the outbox.
+`stg_cala_account_set_members` reads the outbox. So does
+`stg_cala_entry_announcements`: one row per `EntryCreated`, the entry's
+outbox sequence, i.e. its place in cala's posting order. An entry's
+`recorded_at` cannot give that order (it can be backdated, and the outbox
+row announcing it carries the same backdated date).
 
 **Marts:**
 
 - `fct_entries`: one row per double-entry line, with `debit_units` /
-  `credit_units` split out so everything downstream is a plain sum.
+  `credit_units` split out so everything downstream is a plain sum, and
+  `outbox_sequence`, the position of the posting in cala's write order.
 - `fct_transactions`: one row per transaction with entry counts and an
   `is_balanced` flag.
 - `fct_account_balances`: rebuilt from `fct_entries` at the full grain, signed
@@ -171,6 +184,15 @@ only on the outbox (`AccountSetMemberCreated` / `Removed`), so
   recursive walk to the transitive closure. A set can have several parents,
   so it is a DAG: `path` is part of the grain and the walk refuses to
   re-enter a set already on its path. The fixtures reach depth 16.
+- `dim_account_set_members_history`: the same closure over time, one row per
+  (set, member, path, `valid_from_sequence`). The outbox changes of each
+  (set, member) become intervals (an add opens one, the next remove closes
+  it, a change that does not flip the state is dropped), and the recursive
+  walk joins only edges whose intervals overlap, so a path holds on the
+  intersection of its edges. The bounds are outbox sequences; the
+  `recorded_at` of the opening and closing change is carried alongside. Its
+  open rows are `dim_account_set_members`, which
+  `assert_membership_history_matches_current_closure` checks.
 - `dim_account_sets`: one row per set with depth, parent and descendant counts.
 
 ## Findings from the fixtures
@@ -189,6 +211,11 @@ Things the tests surfaced that were not in the design brief:
 - **`dbt build` alone races on a fresh database.** Staging reads seeds through
   `source()`, which dbt does not order after seed loading. `make build` runs
   `dbt seed` first, then `dbt build --exclude resource_type:seed`.
+- **A membership change never moves a set balance.** cala refuses to add or
+  remove a member that has balance history in the set's journal, so a set's
+  balance is the sum of the entries posted while their account was inside
+  it. Evidence and what it means for `reconcile(as_of)` in "Finding:
+  membership changes move no balance" below.
 - **No encumbrance-layer entries** occur in cala's suite; only settled and
   pending. The layer is modelled and tested but not exercised by data.
 - **`recorded_at` is not a cursor.** It is caller-supplied or transaction
@@ -398,7 +425,7 @@ re-merges the account's events and they are redacted again, new event
 included; a full refresh keeps the log; a `forgot` event on the stream is
 honoured on the run that lands it and never filed twice. CI erases an account
 with its entries on the extracted warehouse, rebuilds, extracts again and
-rebuilds, with the six controls green throughout.
+rebuilds, with the seven controls green throughout.
 
 ### Finding: cala has no forgettable fields
 
@@ -425,7 +452,7 @@ guess the meaning of. Seven read-only tools:
 | `list_models()` | every model with its grain and one-line description |
 | `trial_balance(journal_id, as_of=None)` | `rpt_trial_balance` for one journal; with `as_of`, recomputed from `fct_entries` where `recorded_at <= as_of` |
 | `explain_account_balance(account_id, currency, layer, journal_id=None, limit=200)` | the `fct_account_balances` row(s) and the ordered entry chain with running debit, credit and signed totals, plus cala's own figure for the grain |
-| `reconcile(as_of=None, limit=500)` | the leaf and account-set reconciliation controls; `mismatches` is empty when green. With `as_of`, cala's side comes from `cala_balance_history` |
+| `reconcile(as_of=None, limit=500)` | the leaf and account-set reconciliation controls; `mismatches` is empty when green. With `as_of`, cala's side comes from `cala_balance_history`, and an entry rolls into the sets its account was in when it was posted (`dim_account_set_members_history` at the entry's `outbox_sequence`) |
 | `erasures(entity_id=None, limit=100)` | the erasure log from `fct_erasures`: what was redacted, on whose request, and how often a later run had to redact it again |
 | `quality_kpis(last_n=10)` | the last runs of `rpt_quality_kpis` (pass rate, controls, freshness lag, drift); `latest_not_passed_tests`, every test the latest recorded run did not pass (fail, error, warn, skipped); and that run's drift outliers |
 
@@ -456,6 +483,103 @@ and the tool's caveats say so. That is not a bug in either side; it is the
 difference between an event's timestamp and the time its projection was
 written, and a production as-of comparison has to pick one axis and
 snapshot both sides on it.
+
+The same axis has a second, narrower gap. cala versions a balance in the
+order postings take its lock and dates each version with the posting's own
+`recorded_at`, its transaction start. In the fixture journal that cala's
+concurrency test writes, 153 of the 3,340 history versions (12 grains) are
+dated earlier than a lower version of the same balance, by up to 0.96 s. A
+cutoff inside such a window takes a version that already holds a posting
+dated after the cutoff: as of `2026-09-06T15:30:26.715820` the leaf control
+reports 12 `amount_mismatch` rows. On this axis cala never held "the entries
+dated up to T" in that window, so neither side is wrong. An as-of on the
+outbox sequence would have neither gap; it is not built.
+
+A scan of 450 cutoffs (every set balance write and the instant before it,
+every membership change and 1 µs either side, every backdated entry date,
+the start, middle and end of every concurrent window, two even grids),
+on the seeds and again on the extracted warehouse after CI's erasure, gives
+the same picture both times:
+
+| leaf mismatches at the cutoff | explained by | cutoffs |
+|---|---|---:|
+| 0 | | 90 |
+| 2 to 8 | backdated entries (8 grains) | 323 |
+| 6 to 18 | concurrent postings (12 grains, one journal) | 37 |
+
+The set control reports no mismatch at any of the 450, with the membership
+at posting described next and with the closure as of now that it replaces.
+No backdated entry and no concurrent window touches a set member in the
+fixtures; a set would show both through its member.
+
+### Finding: membership changes move no balance
+
+`reconcile(as_of)` needs to know what a membership change does to a set's
+balance: if cala folded a joining member's balance into the set, the as-of
+rollup would be the members' balances at T through the membership valid
+at T; if it does not, each entry belongs to the membership in place when
+it was posted. cala does neither of the first: it forbids the case.
+
+- **The source.** At the commit the fixtures were generated from
+  (`a6f9da11`, cala-ledger 0.26.2-dev), `add_member_in_op` and
+  `remove_member_in_op` (`cala-ledger/src/account_set/mod.rs`) both call
+  `assert_member_history_empty_in_op`, which fails with
+  `MemberHasBalanceHistory` if the member has any `cala_balance_history` or
+  `cala_entries` row in the set's journal
+  (`balance/repo.rs::member_has_balance_history_in_op`). Its comment: the
+  rollup "only folds in a member's activity from the point it joins, so
+  pre-existing balance would be silently dropped, and the symmetric remove
+  case has no safe unfold path either, so we forbid both." cala's own tests
+  `add_member_errors_when_member_has_history` and
+  `remove_member_errors_when_member_has_history` ran when the fixtures were
+  generated; a refused change leaves no outbox row.
+- **Order.** Posters take a SHARED advisory lock on their entry accounts
+  before they read set mappings; the guard takes EXCLUSIVE on the member
+  (`balance/mod.rs`, "the attach fence"). A posting that starts after an add
+  waits and then sees the new membership; an add during an in-flight first
+  posting is refused. So for one account the outbox sequence is the order
+  cala applied its postings and its membership changes.
+- **The data.** All 97 adds: the member had no balance history and no
+  entry in the set's journal before the add (21 got history later, 16 got
+  entries, all after). The one removal (an account leaves `SET ONE` at
+  outbox sequence 265 and joins its parent directly at 266) is of an
+  account that never posted. Each of the 54 set balance versions (15 sets)
+  names a `latest_entry_id` posted to an account inside the set, so no
+  version was written by a membership change, and no set has a balance
+  dated before its first member joined.
+- **Before cala 0.15.0** (PR #697, April 2026) it was the other way:
+  `add_member` posted synthetic `ACCOUNT_SET_ADD_MEMBER_*` entries carrying
+  the member's balance to the set's own account and `remove_member` posted
+  `ACCOUNT_SET_REMOVE_MEMBER_*`. The fixtures have none (no entry posts to
+  a set account). A warehouse fed by an older cala would see them as entries
+  on set accounts, which this package does not model.
+
+So a set's balance is the sum of the entries posted while their account
+was inside it, and because no account joins or leaves with history, that
+is every entry of the accounts inside it now: the current-closure control
+holds on the seeds for that reason. `reconcile(as_of)` rolls each entry
+recorded by the cutoff into the sets whose path in
+`dim_account_set_members_history` holds at the entry's
+`fct_entries.outbox_sequence`, once per set, scoped to the set's journal.
+Two alternatives were rejected. Membership at the cutoff would leave out a
+backdated posting made after an add (cala rolled it in) and keep one made
+after a removal but dated before it (cala did not). Membership at the
+entry's `recorded_at` would leave out every backdated posting of a member,
+even at the end of the timeline. On the fixtures all three agree at every
+cutoff, because cala's guard leaves nothing for them to disagree on;
+`test_as_of_postings_roll_up_by_the_membership_they_were_posted_under`
+builds the disagreement on a copy of the warehouse (the removed account
+posting after it left, backdated into its old membership and before it
+ever joined) and holds the tool to a replay of the outbox.
+
+The membership history is placed on the outbox sequence because
+`recorded_at` cannot place it: it is the operation clock at transaction
+start, 3 of the 98 fixture membership changes are dated before the change
+that precedes them, and a remove can in principle be dated before the add
+it closes. The `recorded_at` of each interval's opening and closing change
+is kept as `valid_from` / `valid_to`; where they are inverted the row is
+valid at no instant on that axis and still exact on the sequence. None is
+inverted in the fixtures.
 
 ## Quality KPIs
 
@@ -499,7 +623,7 @@ Three marts, tagged `quality`, turn the rows into KPIs tracked over time:
 
 | mart | grain | KPI |
 |---|---|---|
-| `fct_test_results` | (invocation, test) | pass rate history per test; `is_control` separates the six accounting controls from the schema tests |
+| `fct_test_results` | (invocation, test) | pass rate history per test; `is_control` separates the seven accounting controls from the schema tests |
 | `fct_row_count_drift` | (invocation, model) | row count against the previous build of the same model; `is_outlier` past `var('row_count_drift_threshold_pct')` (20 by default) |
 | `rpt_quality_kpis` | invocation | one row per run: `pass_rate`, `all_controls_passed`, `outbox_freshness_lag_s`, `entries_freshness_lag_s`, `max_abs_drift_pct`, `outlier_models` |
 
@@ -565,8 +689,9 @@ retention rule required the value to survive the request for a while.
 No auth on the MCP server either: it is a local stdio process over a local
 file, which is the right shape for v1 and the wrong one for anything shared.
 
-Ideas that follow from this one: an as-of membership closure so
-`reconcile(as_of)` can rebuild set rollups at a past instant; a
+Ideas that follow from this one: an as-of on the outbox sequence instead
+of `recorded_at`, which has neither the backdated nor the concurrent-posting
+gap (see "Finding: as-of reconciliation and backdated entries"); a
 `explain_transaction` tool walking a transaction's lines and the template
 that produced them; the same tools over BigQuery once the package has run
 there.
