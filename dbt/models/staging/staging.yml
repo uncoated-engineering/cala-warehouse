@@ -113,6 +113,63 @@ models:
           arguments:
             combination: [entry_id, sequence]
 
+  - name: stg_cala_tx_templates
+    description: >
+      One row per tx template event. Every definition field is CEL source;
+      params, the transaction header and the entries stay JSON text, and the
+      header's six expressions are also unpacked. `sequence` is the version
+      cala's posting path checks; `version` is the values.version field, which
+      cala hardcodes to 1.
+    config:
+      meta:
+        grain: [tx_template_id, sequence]
+    columns:
+      - name: tx_template_id
+        description: cala tx template id.
+        tests: [not_null]
+      - name: sequence
+        description: Event sequence, 1..n per template. The template version cala posts with is the latest one.
+        tests: [not_null]
+      - name: event_type
+        description: "`initialized`; cala's TxTemplateEvent has no other variant."
+        tests:
+          - accepted_values: {arguments: {values: [initialized]}}
+      - name: version
+        description: values.version from the event JSON. cala writes 1 on every template.
+      - name: code
+        description: Template code, unique per template; what a posting call names.
+        tests: [not_null]
+      - name: description
+        description: Plain-text template description (not CEL).
+      - name: metadata
+        description: Template metadata as a JSON string (not CEL).
+      - name: param_definitions
+        description: "JSON array of {name, type, default, description}; `default` is CEL."
+      - name: transaction_definition
+        description: "JSON object of the header's CEL expressions: journal_id, effective, correlation_id, external_id, description, metadata."
+      - name: entry_definitions
+        description: "JSON array of entries in posting order, each {entry_type, account_id, layer, direction, units, currency, description, metadata} as CEL."
+      - name: tx_journal_id_expr
+        description: CEL for the transaction's journal_id.
+      - name: tx_effective_expr
+        description: CEL for the transaction's effective date.
+      - name: tx_correlation_id_expr
+        description: CEL for the transaction's correlation_id, null when the template sets none.
+      - name: tx_external_id_expr
+        description: CEL for the transaction's external_id, null when the template sets none.
+      - name: tx_description_expr
+        description: CEL for the transaction's description, null when the template sets none.
+      - name: tx_metadata_expr
+        description: CEL for the transaction's metadata, null when the template sets none.
+      - name: recorded_at
+        description: When cala recorded the event.
+      - name: event_context
+        description: es-entity context; always null, templates are declared without one.
+    tests:
+      - dbt_utils_free_unique_combination:
+          arguments:
+            combination: [tx_template_id, sequence]
+
   - name: stg_cala_balances
     description: >
       cala's own balance projection, unpivoted from cala_current_balances to

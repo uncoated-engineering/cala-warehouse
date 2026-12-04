@@ -19,6 +19,12 @@ sources:
       - name: cala_entry_events
         description: One `initialized` event per double-entry line. The only stream we model incrementally in v0.
       - name: cala_tx_template_events
+        description: >
+          One `initialized` event per template from cala's API; a later
+          sequence only exists where the table was written to directly (one
+          fixture template, from cala's own cache test). The extractor
+          replaces this stream rather than keying it: the outbox announces
+          only the first event. Staged as stg_cala_tx_templates.
       - name: cala_persistent_outbox_events
         description: >
           cala's outbox (`OutboxEventPayload`, serde-tagged on `type`). The only
